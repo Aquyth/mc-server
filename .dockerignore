@@ -1,0 +1,22 @@
+# state — must never enter the build context
+data/
+world/
+logs/
+backups/
+*.tar.gz
+
+# secrets
+.env
+*.pem
+id_rsa*
+
+# git and docs — no reason to ship these in an image
+.git/
+.gitignore
+BUILD-LOG.md
+README.md
+Jenkinsfile
+deploy/
+
+# the image downloads its own server jar
+*.jar

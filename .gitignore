@@ -1,0 +1,21 @@
+# runtime state — never in git
+data/
+world/
+logs/
+backups/
+*.tar.gz
+
+# secrets
+.env
+*.pem
+id_rsa*
+
+# build artifacts
+*.jar
+sbom.json
+
+# editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
