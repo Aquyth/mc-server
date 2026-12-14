@@ -26,3 +26,7 @@ EXPOSE 25565/tcp
 STOPSIGNAL SIGTERM
 
 USER minecraft
+
+COPY --chown=minecraft:minecraft scripts/ /opt/scripts/
+COPY --chown=minecraft:minecraft config/seed/ /opt/seed/
+ENTRYPOINT ["/opt/scripts/entrypoint.sh"]

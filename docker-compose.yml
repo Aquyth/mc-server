@@ -1,0 +1,21 @@
+services:
+  minecraft:
+    image: ${IMAGE}
+    container_name: mc-staging
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 120s
+    ports:
+      - "192.168.0.50:25566:25565"
+    environment:
+      RCON_PASSWORD: ${RCON_PASSWORD}
+      JAVA_EXTRA_OPTS: ${JAVA_EXTRA_OPTS:-}
+    volumes:
+      - /srv/mc-docker/data-staging:/data
+    mem_limit: 6500m
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/scripts/healthcheck.sh"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
