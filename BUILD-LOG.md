@@ -3,7 +3,7 @@
 > Taking a working native Paper server, containerizing it, and building a real
 > CI/CD pipeline around it — without ever touching the live world.
 
-**Status:** Phase 2 of 13 complete — Dockerfile builds a verified image (Paper 26.3 build 273)
+**Status:** Phase 3 of 13 complete — entrypoint, seed configs and Compose wired; first run pending (Phase 4)
 **Started:** 2026-12-05
 **Author:** sharm
 **Repository:** https://github.com/aquyth/mc-server (public)
@@ -83,8 +83,12 @@ Terms I actually had to learn, in my own words. Grows every phase.
 | **ARG vs ENV** | `ARG` is a build-time variable, gone when the container runs. `ENV` persists into runtime. My Paper version/SHA/URL pins are ARGs on purpose: they exist to build the image, not to configure the running server. |
 | **Layer & cache** | Each Dockerfile instruction makes a filesystem layer. Unchanged layers are reused from cache on rebuild instead of re-executed. Cleanup must happen in the *same* layer or the deleted files still ship inside the earlier one. |
 | **Checksum verification** | Comparing a downloaded file's `sha256` fingerprint against the expected value from the source — `sha256sum -c` in the build, then again inside the finished image. Mismatch fails the build immediately instead of producing a silently broken artifact. |
-| **Entrypoint** | The main job baked into an image that runs when a container starts. Ours is not written until Phase 3; until then `--entrypoint <tool>` temporarily swaps the job for one-off checks like `sha256sum` or `id`. |
+| **Entrypoint** | The main job baked into an image that runs when a container starts — ours is `scripts/entrypoint.sh` (Phase 3). `--entrypoint <tool>` temporarily swaps the job for one-off checks like `sha256sum` or `id`. |
 | **UID/GID collision** | Two accounts cannot share one numeric ID. The Temurin base ships an `ubuntu` user/group at 1000, so creating `minecraft` at 1000 failed until the unused default was removed *inside the image*. |
+| **Seed file / copy-if-missing** | A default shipped in the image or repo and copied into the data volume *only if absent there*. Paper would otherwise generate factory defaults (view-distance 10 etc.) into the volume on first run; the seed answers that question with our tested values once, then never overwrites a volume's real config again. |
+| **Exec form vs shell form** | `ENTRYPOINT ["/path"]` (JSON array, exec form) runs the program directly as PID 1. Shell form wraps it in `/bin/sh -c`, putting a middleman between Docker's signals and the process. Signals are why the distinction matters. |
+| **Healthcheck contract** | A healthcheck script answers solely by exit code: 0 = healthy, non-zero = not ready/failed, printed output is for humans. Ours greps Paper's log for `Done (` — the line written only after the world loads — because an open port proves nothing about readiness. |
+| **Word splitting (deliberate)** | An unquoted `${JAVA_EXTRA_OPTS:-}` becoming several separate JVM flags. Shellcheck normally warns (SC2086); here the splitting *is* the feature — one env var holding multiple flags — so it is disabled on that one line with a comment saying why. |
 
 ---
 
@@ -108,6 +112,12 @@ Terms I actually had to learn, in my own words. Grows every phase.
 | Container UID/GID | `minecraft` at **1000**, matching host user `sarthak` | Picking a free ID like 1001 to dodge the collision | UID 1000 alignment means files the container writes into the bind-mounted data directory appear on the host owned by `sarthak`, so backups and inspection from the host just work. The Temurin base's unused default `ubuntu` account (also 1000) is removed inside the image to free the ID. |
 | Image size | Accept 602 MB as-is | Slimming the base (jlink/distroless) this phase | The Java 25 base dominates; the jar is 53 MB. A slimmer image is a legitimate future optimization but not this project's scope — noted, not chased. |
 | Jar ownership in image | Jar stays root-owned, world-readable; only the `/data` directory is `chown`ed to `minecraft` | `chown -R minecraft /data` | The server only needs to *read* the jar. Recursive chown would force Docker to copy all 53 MB into a new layer merely to change an owner stamp. Directory-only ownership gives the server write access to its world/logs/config without bloating the image or making the game files writable. |
+| Distances & heap | `view-distance=12`, `simulation-distance=10`, `-Xms5G -Xmx5G` — the values my live server actually runs today | The predecessor doc's recorded 7/6 and 4G | I corrected the mentor from my own machine: after October I raised distances to 12/10 and heap to 5G out of the "ceiling" the doc mentioned, and it ran perfectly. Machine evidence supersedes the older document; both corrections are recorded here rather than silently rewritten. Phase 4's TPS check re-verifies 12/10 in the container. |
+| Mojang IPv6 flag | Opt-in via `JAVA_EXTRA_OPTS`, set on the ThinkPad, empty on EC2 | Baking `-Djava.net.preferIPv6Addresses=true` into the entrypoint as-is | That flag exists because *my home* IPv4 path to Mojang's CDN times out (proven Nov 2026 with `-4`/`-6` curl tests). EC2 has no such fault. Environment-specific flags belong in the environment, not the image — one image, both networks. |
+| Seed whitelist | `white-list=false` in the seed | `white-list=true` as on the live server | A fresh volume with whitelist on and an empty `whitelist.json` locks out every smoke test. Enabling it later, once real usernames exist, is a volume-side config change that copy-if-missing seeding will respect. |
+| Healthcheck method (v1) | Grep Paper's log for `Done (` | Port-open check, or RCON `list` from day one | The port opens before the world loads, so a port check can lie green. `Done (` is written exactly when joins become possible. An RCON-based check is stronger but needs password plumbing and more moving parts — noted as a v2 upgrade, not Phase 3 scope. |
+| Compose memory limit | `mem_limit: 6500m` | 5500m (estimated from the stale 4G heap figure) | The real 5G heap plus ~0.8G JVM non-heap needs the larger ceiling. Consequence: staging cannot run beside the native 5G server on this 8GB box — Phase 4 stops the native one for tests. |
+| Staging port bind | `192.168.0.50:25566:25565` in Compose | `25566:25565` (all interfaces) or `0.0.0.0` | Docker-published ports bypass `ufw`, so binding to the LAN address is the firewall compensating control. EC2 gets its own binding/security-group treatment in Phase 8. RCON 25575 is never published, in any environment. |
 
 ---
 
@@ -336,6 +346,98 @@ verified jar with the correct non-root user, but has no entrypoint yet, so
 it cannot run the server until Phase 3. Screenshots exist in the terminal
 (build success, `docker images`, `id` output) ready for Phase 11 evidence.
 
+### 2026-12-14 — Phase 3: seed configs, entrypoint, Compose
+
+**Why:** make the image *runnable as the same server I already trust* —
+same tuned settings, same JVM flags — with all runtime wiring proven safe
+before the first actual start in Phase 4.
+
+**Corrections to the predecessor doc, from the machine itself:** the old
+build log recorded `view-distance=7`, `simulation-distance=6`, and a 4G
+heap. The live server today runs **12 / 10** and **5G** — values I had
+changed after October and confirmed running perfectly. The seed and
+entrypoint adopt 12/10 and 5G. When documentation and the machine disagree,
+the machine wins, and the disagreement gets recorded instead of erased.
+
+**Seed configs (`config/seed/`):**
+
+- `eula.txt` — Mojang's generated wording with `eula=true`. Paper refuses
+  to start without it; the seed accepts deliberately so first runs are
+  autonomous.
+- `server.properties` — port 25565 (container-internal), view 12, sim 10,
+  max-players 10, spawn-protection 0, motd `Thinkserver`,
+  `white-list=false` (the one deliberate difference from the live server: a
+  fresh volume whitelisting nobody would lock out every smoke test),
+  `enable-rcon=true`, `rcon.port=25575` — and **no password**, which the
+  entrypoint injects from the environment into the volume copy.
+
+**Entrypoint (`scripts/entrypoint.sh`, 991 bytes, executable, `bash -n`
+clean):** shebang + `set -euo pipefail`; `cd /data`; copy-if-missing loop
+for both seed files (an existing volume config is never overwritten);
+`sed` RCON-password injection only when `RCON_PASSWORD` is set; then
+`exec java -Xms5G -Xmx5G ${JAVA_EXTRA_OPTS:-}` followed by my live
+`start.sh`'s full Aikar G1GC flag set **verbatim** — read from
+`/opt/minecraft/survival/start.sh` (read-only, per Phase 0) rather than
+recalled. One adaptation: the home-only
+`-Djava.net.preferIPv6Addresses=true` moved out of the baked-in flags into
+`JAVA_EXTRA_OPTS`, so EC2 runs the identical image with it empty. `exec`
+makes Java replace bash, so signals reach the server directly. The
+unquoted expansion carries a `shellcheck disable=SC2086` comment because
+the word-splitting is the feature.
+
+**Healthcheck (`scripts/healthcheck.sh`, 59 bytes):** one meaningful line —
+`grep -q "Done (" /data/logs/latest.log`. Exit code 0 once Paper prints its
+world-loaded line. v1 limits noted honestly: proves loaded-once-this-run;
+an RCON-based check is the recorded v2 upgrade.
+
+**Dockerfile wiring:** appended
+`COPY --chown=minecraft:minecraft scripts/ /opt/scripts/`,
+`COPY --chown=minecraft:minecraft config/seed/ /opt/seed/`, and exec-form
+`ENTRYPOINT ["/opt/scripts/entrypoint.sh"]`. Rebuild: Steps 1–11 cached,
+12–14 fresh, success — new image ID **`173f14f9f6fc`**, same tag
+`mc-paper:26.3-273-local`.
+
+**Compose (`docker-compose.yml`, staging):** one service `minecraft`,
+container `mc-staging`; `restart: unless-stopped`; `init: true`;
+`stop_grace_period: 120s`; ports `"192.168.0.50:25566:25565"` (LAN bind
+only — Docker publishing bypasses `ufw`; RCON deliberately unpublished);
+volume `/srv/mc-docker/data-staging:/data`; `mem_limit: 6500m` (revised up
+from an early 5.5G estimate once the real 5G heap surfaced — staging and
+the native server cannot run side by side on 8 GB, Phase 4 stops the
+native one); healthcheck every 10s, timeout 5s, 12 retries, 60s start
+grace.
+
+**Real `.env`:** copied from the blank-form example; password generated
+with `openssl rand -hex 24` (hex-only so the entrypoint's `sed` delimiter
+can never collide with a `/` or `&`), never displayed, never committed.
+Verified without printing it: non-secret lines eyeballed, password
+presence proven by `grep -q` exit code, and `git status` confirming
+`.env` is absent. That verification caught a real bug before first run:
+`JAVA_EXTRA_OPTS=Djava...` missing its leading hyphen — fixed to
+`-Djava...` in nano. Compose then validated via
+`docker compose config >/dev/null` — full resolved output, secret
+included, sent straight to the discard device.
+
+**State at phase end:** image rebuilt and Compose validated, but the
+server has **not been started yet** — first run is Phase 4. On the
+ThinkPad, `Dockerfile` shows modified (Phase 3 wiring over the committed
+Phase 2 version) and `config/`, `scripts/`, `docker-compose.yml` untracked;
+commit + docs sync pending at the next admin pass.
+
+**Learned:**
+
+- Paper generating its own `server.properties` is not an argument against
+  seeding. The seed decides what "fresh" means; copy-if-missing means
+  Paper's file, once it exists, is sovereign.
+- Read the proven script, don't recall it. Two of my "known" values (heap,
+  distances) were stale by exactly the upgrades I made later and forgot to
+  document in the old log.
+- Verifying a config *before* first run — grepping the non-secret lines,
+  proving the secret by exit code — turned a would-be runtime mystery into
+  a typo caught at a desk.
+- `docker compose config` without redirection prints secrets. Validation
+  and display are separable; use the discard device.
+
 ---
 
 ## 6. Mistakes index
@@ -345,14 +447,15 @@ it cannot run the server until Phase 3. Screenshots exist in the terminal
 | 1 | Retried `apt upgrade` twice while `unattended-upgrades` held the dpkg lock, expecting it to behave differently | Waited for the background job to finish, then re-ran the upgrade | 0 |
 | 2 | Ran `docker run hello-world` before joining the `docker` group → `permission denied while trying to connect to the docker API at unix:///var/run/docker.sock` | `sudo usermod -aG docker sarthak`, then a fresh login (group lists are read at process creation) | 0 |
 | 3 | First `docker build` failed at Step 8: `groupadd: GID '1000' already exists` (exit 4) — the Temurin base ships a default `ubuntu` user/group at 1000 | Removed the unused `ubuntu` account inside the image (`userdel -r ubuntu`, tolerant `groupdel`), then created `minecraft` at 1000; rebuilt from cache | 2 |
+| 4 | `.env` contained `JAVA_EXTRA_OPTS=Djava.net.preferIPv6Addresses=true` — missing the leading hyphen every `-D` JVM flag requires | Caught by the pre-run verification grep (before any container start); fixed in nano to `-Djava...` and re-grepped | 3 |
 
 ---
 
 ## 7. Open items
 
-- [ ] Containerize the server — Phases 3–4 next (entrypoint, compose, persistence proof)
-- [x] Dockerfile — Phase 2, image `mc-paper:26.3-273-local` built and verified (602 MB)
-- [ ] Commit + push the Dockerfile and the updated docs from the ThinkPad repo
+- [ ] First run + persistence proof — Phase 4, next
+- [x] Seed configs, entrypoint, healthcheck, Compose — Phase 3, image rebuilt as `173f14f9f6fc`
+- [ ] Commit + push the Phase 3 files (`Dockerfile` modified, `config/`, `scripts/`, `docker-compose.yml` new) and the updated docs from the ThinkPad repo
 - [x] Repo skeleton — Phase 1, commit `206c93e` pushed to `aquyth/mc-server`
 - [ ] Copy the updated `README.md` / `BUILD-LOG.md` to the ThinkPad repo and commit them
 - [ ] Regenerate the GitHub PAT before its 90-day expiry, then update the credential where it's stored on the ThinkPad
@@ -373,10 +476,11 @@ Screenshots, pipeline runs, and measured numbers. Filled in from Phase 11.
 |---|---|
 | Public repo + first commit `206c93e` | https://github.com/aquyth/mc-server |
 | Successful build + `docker images` (602 MB) + `id` verification | Terminal screenshots, captured Phase 2 (filed Phase 11) |
+| Phase 3 rebuild (`173f14f9f6fc`, Steps 12–14) + `compose config valid` | Terminal output, captured Phase 3 (filed Phase 11) |
 | Architecture diagram | README.md |
 | Jenkins green pipeline | TODO |
 | Trivy scan output | TODO |
 | `docker ps` on EC2 | TODO |
 | In-game join screen | TODO |
 | Deploy duration | TODO |
-| Image size | TODO |
+| Image size | 602 MB (`mc-paper:26.3-273-local`) |
