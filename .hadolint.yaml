@@ -1,0 +1,6 @@
+# DL3008: OS package versions are intentionally not pinned.
+# Exact apt versions disappear from distro repositories quickly and would make
+# rebuilds brittle. We pin the base image, Paper build, SHA-256 checksum, and
+# image tag instead. Trivy will catch actual CVEs in installed packages later.
+ignored:
+  - DL3008
