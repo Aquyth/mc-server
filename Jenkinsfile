@@ -7,13 +7,15 @@ pipeline {
             }
         }
         stage('Lint') {
-            steps {
-                sh '''
-                    docker run --rm -v "$PWD:/work" hadolint/hadolint hadolint Dockerfile
-                    docker run --rm -v "$PWD:/work" koalaman/shellcheck scripts/*.sh
-                '''
-            }
-        }
+	    steps {
+		script {
+			def hostWorkspace = env.WORKSPACE.replace('/var/jenkins_home', '/srv/jenkins/home')
+
+			sh "docker run --rm -v ${hostWorkspace}:/work hadolint/hadolint /work/Dockerfile"
+			sh "docker run --rm -v ${hostWorkspace}:/work koalaman/shellcheck /work/scripts/*.sh"
+			}
+		}
+	}
         stage('Hello') {
             steps {
                 echo 'Jenkins checked out the repo and found the Jenkinsfile.'
