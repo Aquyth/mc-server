@@ -1,5 +1,7 @@
 FROM eclipse-temurin:25-jre
 
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
 ARG PAPER_BUILD=273
 
 ARG PAPER_SHA256=2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364
@@ -25,7 +27,7 @@ EXPOSE 25565/tcp
 
 STOPSIGNAL SIGTERM
 
-USER minecraft
+USER 1000
 
 COPY --chown=minecraft:minecraft scripts/ /opt/scripts/
 COPY --chown=minecraft:minecraft config/seed/ /opt/seed/
