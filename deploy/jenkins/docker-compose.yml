@@ -1,0 +1,13 @@
+services:
+  jenkins:
+    build: .
+    image: mc-server-jenkins:local
+    container_name: jenkins
+    restart: unless-stopped
+    ports:
+      - "192.168.0.50:8080:8080"
+    volumes:
+      - /srv/jenkins/home:/var/jenkins_home
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - "${DOCKER_GID}"
