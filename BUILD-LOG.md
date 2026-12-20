@@ -3,7 +3,7 @@
 > Taking a working native Paper server, containerizing it, and building a real
 > CI/CD pipeline around it — without ever touching the live world.
 
-**Status:** Phase 3 of 13 complete — entrypoint, seed configs and Compose wired; first run pending (Phase 4)
+**Status:** Phase 6 of 13 complete — image published to private Docker Hub (Phase 5); Jenkins running on the ThinkPad with Docker-in-Jenkins verified (Phase 6); pipeline job next (Phase 7)
 **Started:** 2026-12-05
 **Author:** sharm
 **Repository:** https://github.com/aquyth/mc-server (public)
@@ -89,6 +89,15 @@ Terms I actually had to learn, in my own words. Grows every phase.
 | **Exec form vs shell form** | `ENTRYPOINT ["/path"]` (JSON array, exec form) runs the program directly as PID 1. Shell form wraps it in `/bin/sh -c`, putting a middleman between Docker's signals and the process. Signals are why the distinction matters. |
 | **Healthcheck contract** | A healthcheck script answers solely by exit code: 0 = healthy, non-zero = not ready/failed, printed output is for humans. Ours greps Paper's log for `Done (` — the line written only after the world loads — because an open port proves nothing about readiness. |
 | **Word splitting (deliberate)** | An unquoted `${JAVA_EXTRA_OPTS:-}` becoming several separate JVM flags. Shellcheck normally warns (SC2086); here the splitting *is* the feature — one env var holding multiple flags — so it is disabled on that one line with a comment saying why. |
+| **Bind-mount shadowing** | Mounting a host folder over a container directory *hides* whatever the image had there — it does not merge. Baking content into a directory you later mount over makes that content unreachable: the exact cause of the first crash loop. |
+| **`/opt` vs `/data`** | `/opt` holds image-owned, mount-proof content (the jar, the scripts). `/data` is the single doorway to the host volume. Anything that must survive on every machine belongs in `/opt`; anything that must persist belongs in `/data`. |
+| **Paperclip** | Paper's launcher shim: the distributed `paper.jar` is a patcher, which downloads Mojang's actual server jar (`mojang_26.3.jar`) at first run. That network hop is its own failure surface, distinct from Paper itself. |
+| **Operator level** | Permission tier per player in `ops.json` (0–4). A fresh volume has none, so even the owner is level 0 and `/tps`/`spark` answer "unknown command." Writing `ops.json` into the volume with the player's UUID from the join log is the password-free way to grant it. |
+| **`docker attach`** | Connects terminal to a container's stdio. Without interactive stdin (`-i`/TTY), input silently goes nowhere — output streams, keystrokes echo, `Ctrl+P Ctrl+Q` detach echoed as literal `^P`. Headless server consoles are reached via RCON or by editing volume files, not by attach. |
+| **Compressed vs unpacked size** | The same image measures differently in three places: 602 MB unpacked on local disk, 169 MB gzip-compressed on Docker Hub, 330 MB content size in Jenkins' image listing. Report which measurement you mean or the numbers look like a contradiction. |
+| **Derivative image** | A new image built `FROM` an existing one to add a tool — here Jenkins + `docker.io`/`docker-cli`. Rebuilding it from its checked-in Dockerfile + Compose reproduces the identical controller on any machine; installing by hand inside a running container would vanish on the next rebuild. |
+| **`docker.io` vs `docker-cli` (Debian)** | On Debian/Ubuntu the `docker.io` package ships the daemon; the `docker` *client* binary lives in the separate `docker-cli` package. Installing the daemon package alone leaves `docker: command not found` — proven by `dpkg -L` listing no `bin/docker` file. |
+| **Socket group / `group_add`** | `/var/run/docker.sock` is group-owned (GID 108 on the ThinkPad). A container user needs that group to talk to the daemon; Compose's `group_add` grants it per-container without baking host GIDs into the image. |
 
 ---
 
@@ -118,6 +127,15 @@ Terms I actually had to learn, in my own words. Grows every phase.
 | Healthcheck method (v1) | Grep Paper's log for `Done (` | Port-open check, or RCON `list` from day one | The port opens before the world loads, so a port check can lie green. `Done (` is written exactly when joins become possible. An RCON-based check is stronger but needs password plumbing and more moving parts — noted as a v2 upgrade, not Phase 3 scope. |
 | Compose memory limit | `mem_limit: 6500m` | 5500m (estimated from the stale 4G heap figure) | The real 5G heap plus ~0.8G JVM non-heap needs the larger ceiling. Consequence: staging cannot run beside the native 5G server on this 8GB box — Phase 4 stops the native one for tests. |
 | Staging port bind | `192.168.0.50:25566:25565` in Compose | `25566:25565` (all interfaces) or `0.0.0.0` | Docker-published ports bypass `ufw`, so binding to the LAN address is the firewall compensating control. EC2 gets its own binding/security-group treatment in Phase 8. RCON 25575 is never published, in any environment. |
+| Jar placement in image | `/opt/paper.jar`, launched by absolute path | `/data/paper.jar` beside the entrypoint's working directory | First run crash-looped: the volume bind-mounted over `/data` shadowed the baked-in jar. `/opt` is outside every mount, so the jar is reachable on any fresh volume, any host, forever. `/data` remains purely the volume doorway. |
+| Home IPv6 flag in container | Removed from staging `.env` (`JAVA_EXTRA_OPTS=`) after proof | Keeping host-proven `-Djava.net.preferIPv6Addresses=true` inside the container | Paperclip's Mojang download died `Network is unreachable`: preferring IPv6 into Docker's IPv4-only bridge means no route. Container `curl` to the same CDN answered Cloudflare headers, eliminating the network itself. Docker NATs outbound over host IPv4, so the home fault the flag was built for does not apply inside. Environment flags are for environments. |
+| RCON password injection | Grep-then-replace-or-append (`sed` with `\|` delimiter) | Replace-only `sed s/^rcon.password=.*/.../` | Replace-only silently no-ops when the key is absent — and Paper *generates* that key (empty) only after the entrypoint has run. First boot therefore always missed. Append-if-missing makes boot one deterministic, proven by `RCON running on 0.0.0.0:25575` with no WARN. |
+| Console access method | Edit volume files (`ops.json` with the player's UUID) and restart; RCON for runtime commands | `docker compose attach` + typing `op ...` | Attach on a non-TTY container connects output only: keystrokes echo (`^P` literals), nothing reaches Paper. The volume is the server's memory — writing there is authoritative and survives restarts. (Accidental `Ctrl+C` during the attach detour produced a *graceful* Paper stop — all chunks saved — a fortunate proof of the shutdown hook, not a method to use.) |
+| Registry identity for the proven image | Tag `aquyth/mc-paper:26.3-273`, **private** repo, pushed once by hand in Phase 5 as the seed artifact | Public repo, or floating `latest` | Private avoids redistributing Mojang's bundled jar (free tier includes one private repo — exactly what's needed). Version+build tag names the content precisely; Jenkins will add git-sha-suffixed tags later. The GitHub repo (public) remains the portfolio artifact — interviewers read code, they don't pull random images. |
+| Registry tokens on the ThinkPad | Docker Hub PAT entered interactively via `docker login` (no `-p` flag) | `docker login -u aquyth -p <token>` in a command line | The `-p` form lands the token in shell history and process listings. Interactive login stores the credential in `~/.docker/config.json` without ever printing it. Same discipline as the GitHub PAT. |
+| Jenkins image strategy | Checked-in derivative image (`deploy/jenkins/`: Dockerfile + Compose), home in `/srv/jenkins/home` | `apt install jenkins` on the host, or hand-installing tools into the running container | Host apt would fight the host's Java 25 (Jenkins wants 17/21) and is unreproducible. A derivative image is rebuildable anywhere from two files, and the home volume survived three container recreations during this very phase — admin user, plugins, and history intact throughout. |
+| Docker access from Jenkins | Socket mounted **plus** `group_add` for the socket's GID (108), CLI from `docker-cli` | Socket mount alone; or a remote daemon over TCP | The official Jenkins image has no Docker CLI, and the socket is group-restricted — both halves are needed. TCP daemon exposure (2375) is root-equivalent and constantly scanned; the mounted socket never leaves the host. The residual risk (socket ≈ root on this host) is accepted deliberately for a dedicated LAN-only server and stated in the README rather than hidden. |
+| Jenkins network exposure | Bound to `192.168.0.50:8080` (LAN only), poll-SCM instead of webhooks | Public 8080 for GitHub webhooks | An internet-facing Jenkins is among the most cryptomined services in existence. Polling every 5 minutes (`H/5`) costs a few minutes' delay and zero inbound exposure. |
 
 ---
 
@@ -422,7 +440,8 @@ included, sent straight to the discard device.
 server has **not been started yet** — first run is Phase 4. On the
 ThinkPad, `Dockerfile` shows modified (Phase 3 wiring over the committed
 Phase 2 version) and `config/`, `scripts/`, `docker-compose.yml` untracked;
-commit + docs sync pending at the next admin pass.
+commit + docs sync pending at the next admin pass. (Both were done in the
+admin round before Phase 4: docs copied, Phase 3 committed and pushed.)
 
 **Learned:**
 
@@ -438,6 +457,219 @@ commit + docs sync pending at the next admin pass.
 - `docker compose config` without redirection prints secrets. Validation
   and display are separable; use the discard device.
 
+### 2026-12-18/19 — Phase 4: first run, three failures, persistence proven
+
+**Why:** actually start the thing — and prove, by test rather than
+assertion, the three persistence promises the resume will make: world
+survives recreation, config edits survive redeploys, shutdown saves cleanly.
+
+**Pre-flight:** native server confirmed stopped (no 5G-vs-5G RAM collision);
+no listeners on 25565/25566/8080; staging volume empty and `sarthak`-owned.
+
+**Failure 1 — the bind-mount shadow (Step 8 of the run).** First
+`docker compose up -d` crash-looped `Restarting (1)` with
+`Error: Unable to access jarfile paper.jar`. Diagnosis by evidence: the
+entrypoint's seeding *had* worked (the volume held `eula.txt` +
+`server.properties`, `minecraft`-owned), but the jar — baked into the image
+at `/data/paper.jar` — was hidden underneath the bind mount of the
+(then jar-less) host folder over `/data`. Mounts cover; they never merge.
+Fix, permanent rather than a one-off copy: jar relocated to
+**`/opt/paper.jar`** in the Dockerfile, entrypoint now launches
+`-jar /opt/paper.jar`. Rebuild: Step 7 re-ran printing
+`/opt/paper.jar: OK`; Steps 2–6 cached. New image `af624f0a5a77`.
+A first `compose up` before the rebuild simply re-ran the old image —
+editing a Dockerfile changes the recipe, not the cake.
+
+**Failure 2 — IPv6 preference inside Docker.** With the jar found, Paper
+booted far enough for Paperclip to fetch Mojang's jar — and died:
+`Downloading mojang_26.3.jar ← Failed ... java.net.SocketException:
+Network is unreachable`. Elimination by test: a one-off container `curl`
+to the same CDN returned real Cloudflare headers (a 404 on a bare-root
+HEAD is a healthy round-trip), so container networking was fine. Cause:
+`JAVA_EXTRA_OPTS=-Djava.net.preferIPv6Addresses=true` — correct on the
+host since November — made container Java prefer IPv6 into Docker's
+IPv4-only bridge, where no IPv6 route exists. Fix: flag removed from the
+ThinkPad `.env`. Docker NATs outbound traffic over host IPv4, so even the
+original home-IPv4 fault is bypassed from inside. Env flags are for
+environments; the image stays identical for EC2.
+
+**First success:** `Done (27.887s)!`, fresh world, RCON WARN present (see
+Failure 3), healthcheck flipped `(healthy)`. Joined as Aquyth, played
+~25 minutes, earned `[Acquire Hardware]`, `[Stone Age]`,
+`[Isn't It Iron Pick?]`, `[The Cutest Predator]`.
+
+**Failure 3 — RCON first-boot gap.** Log: `No rcon password set in
+server.properties, rcon disabled!` My hypothesis (seed omits the key) was
+wrong in an instructive way: the volume file *did* contain
+`rcon.password=` (line 54) — Paper generates its full properties file,
+empty key included, **after** the entrypoint ran. Replace-only `sed` had
+nothing to replace on boot one, and would have healed on boot two. Fix:
+grep-check then replace-or-append (`sed` delimiter now `|`), making boot
+one deterministic. Recreating proved it:
+`Thread RCON Listener started` / `RCON running on 0.0.0.0:25575`, no WARN.
+Second boot also ran faster (`Done (17.476s)`, spawn prep 1 ms vs 10.7 s) —
+the existing world on the volume, quietly proving persistence.
+
+**Console access detour.** `/tps` and `/spark tps` answered "Unknown or
+incomplete command" — permission level 0 on a fresh volume, not missing
+commands (both were logged as issued). `docker compose attach` + typing
+`op Aquyth` did nothing: output-only on a non-TTY container, `Ctrl+P
+Ctrl+Q` echoed as literal `^P`. `Ctrl+C` then SIGINT'd Paper — which
+stopped **gracefully**: players saved, all dimensions saved, `Saved 1306
+block chunks ... in 1.63s`. An accidental but valid shutdown proof, and a
+clear warning: never Ctrl+C a console you believe is detached. Correct
+method: write `ops.json` (UUID taken from the join log) into the volume
+while stopped, boot, and the player is level-4 op before connecting.
+
+**Result, measured:** **TPS 20 / 20 / 19.9** in-container with the real
+12/10 distances and 5G heap — matching the native server. Persistence
+edit-survival test then passed exactly as designed: `motd` edited in the
+volume, `down`/`up`, marker intact — copy-if-missing verified by
+experiment, not by reading the script.
+
+**Learned:**
+
+- A bind mount is a sheet over a table, not a merge of two tables. Content
+  you bake into a directory you intend to mount over is content you lose.
+- "Network is unreachable" from inside a container is as likely a
+  *preference* problem (wrong address family first) as a routing problem.
+  One `curl` from inside the same network separates them.
+- Replace-only edits fail silently when the key doesn't exist yet. Ask,
+  then replace-or-append — and remember other programs write files too,
+  late, after your script has run.
+- Output-only attach is a trap on headless containers. The volume is the
+  server's memory; edit it while stopped and restart.
+- SIGINT to Paper is a *polite* shutdown, not a kill — its hook saves
+  everything. Still: use `docker compose stop` (SIGTERM, `STOPSIGNAL`)
+  deliberately, never by terminal accident.
+
+**State at phase end:** staging container running healthy on
+`192.168.0.50:25566`, world + advancements persisted in the volume,
+edit-survival and TPS proven. ThinkPad working tree carries the
+`/opt/paper.jar` relocation, the entrypoint append-if-missing fix, and the
+`.env` IPv6-flag removal — commit + docs sync pending at the next admin
+round, when Phase 5's push will sweep them up anyway.
+
+### 2026-12-19 — Phase 5: publish to Docker Hub (private)
+
+**Why:** everything so far lives only on the ThinkPad. Publishing turns the
+proven image into a versioned artifact that any other machine — later,
+Jenkins-driven — can pull by name.
+
+**Did:**
+
+- Created the **private** Docker Hub repo `aquyth/mc-paper` (free tier's
+  single private slot) and a Read/Write personal access token, stored
+  privately and never pasted into chat, history, or any committed file.
+- Logged in interactively (`docker login` — username, then token at the
+  password prompt; no `-p` flag, so nothing lands in shell history).
+- Tagged and pushed: `docker tag mc-paper:26.3-273-local
+  aquyth/mc-paper:26.3-273` then `docker push`. Hub reported **169 MB** —
+  the same image `docker images` calls 602 MB, gzip-compressed for
+  transfer. Both numbers recorded, labelled.
+- **Pull-back proof:** deleted *both* local tags (the `-local` one and the
+  registry one — stronger than the single-tag test), pulled fresh, and
+  confirmed the local image set reduced to the Temurin base plus the
+  pulled `aquyth/mc-paper:26.3-273`. The currently running staging
+  container was unaffected — a running container survives its image tag
+  being deleted; the tag is a label, not the process.
+- Repointed staging `.env`: `IMAGE=aquyth/mc-paper:26.3-273`, validated
+  with the secret-discarding `docker compose config >/dev/null` pattern.
+- **Reboot recovery (unplanned, proven):** during this phase the
+  container had been `docker compose down`ed and the ThinkPad rebooted.
+  `docker compose ps` showed nothing — correctly: `down` *removes* the
+  container, and `restart: unless-stopped` only resurrects containers
+  that still exist. `docker compose up -d` recreated it from the registry
+  image against the surviving volume, healthy in seconds. Image ≠
+  container, demonstrated by a real reboot rather than a diagram.
+
+**State at phase end:** private artifact live on Docker Hub as
+`aquyth/mc-paper:26.3-273`; staging healthy on the pulled image; `.env`
+points at the registry name.
+
+### 2026-12-19 — Phase 6: Jenkins on the ThinkPad
+
+**Why:** the controller must outlive the ephemeral EC2 — and Jenkins'
+Java (17/21) must not fight the host's Java 25. So Jenkins runs in its
+own container, on its own terms, LAN-only.
+
+**Did:**
+
+- Prepared `/srv/jenkins/home` owned `1000:1000` (the container's user —
+  the Phase 0 bind-mount lesson, applied from the start this time).
+- Started official `jenkins/jenkins:lts-jdk21` bound to
+  `192.168.0.50:8080:8080` (LAN only, never public), home bind-mounted,
+  Docker socket mounted with `--group-add` for the socket's GID (108).
+- Completed the setup wizard: initial admin password read from the
+  volume's `secrets/initialAdminPassword` (never pasted anywhere),
+  suggested plugins, first admin account (`aquyth`), Jenkins URL set to
+  the LAN address.
+- Verified the needed plugin set installed (Git, GitHub, Pipeline/
+  Workflow, Credentials Binding, Docker Pipeline, SSH Agent) — names in
+  the UI don't always match docs ("Git server" ≠ the Git client plugin),
+  so presence was confirmed on the Installed page, not assumed from
+  search results.
+- Stored the **Docker Hub credential** in Jenkins (Username-with-password,
+  ID `dockerhub`): the pipeline can push without the token ever existing
+  in the repo. The public GitHub repo deliberately gets **no** credential
+  — anonymous clone needs nothing, and an unneeded secret is attack
+  surface.
+- Created the `mc-server-ci` **Pipeline** job and a minimal proof
+  Jenkinsfile (`echo` + `ls -la`) so the checkout loop can be proven
+  before real stages hang off it.
+
+**Broke, three times — all in the derivative-image detour:**
+
+1. **No Docker CLI in the official Jenkins image.**
+   `docker exec jenkins docker --version` →
+   `executable file not found in $PATH`. Fix path chosen: a checked-in
+   **derivative image** (`deploy/jenkins/Dockerfile`: `FROM
+   jenkins/jenkins:lts-jdk21` + `apt-get install docker.io`), built and
+   run via its own Compose file — reproducible, unlike hand-installing
+   into a running container.
+2. **Container-name conflict.** `docker compose up` refused:
+   `Conflict. The container name "/jenkins" is already in use by
+   container "6aa53663..."`. The original Jenkins was still occupying the
+   name and port 8080. Fix order matters: `docker rm -f jenkins` *first*,
+   then `up`. Data survived because `JENKINS_HOME` is the bind-mounted
+   volume — only the box changed, three times, with the admin account
+   and plugins intact each time.
+3. **`docker.io` installed, CLI still missing.** Rebuilt Jenkins answered
+   `200` on the login page but `docker` was still not found.
+   `/usr/bin/docker*` showed only the base image's `docker-init -> tini-static`
+   symlink; `dpkg -l` said `docker.io 26.1.5+dfsg1-9+deb13u1+b1 (ii)`, yet
+   `dpkg -L docker.io` listed **no `bin/docker`**. Debian splits the
+   client into **`docker-cli`**. One-line fix to the derivative
+   Dockerfile, rebuild, recreate — then `docker --version` printed from
+   inside Jenkins. Root cause discipline, again: PATH was fine, package
+   registration was fine, the *file* simply wasn't in the package chosen.
+
+Also in this phase: a `docker-compose.yaml` vs `.yml` filename slip and a
+doubled `deploy/jenkins/deploy/jenkins/...` path from running `-f` inside
+the folder — both mine, both fixed by simplifying to "cd in, plain
+`docker compose up`." The `WARN ... Bake ... buildx isn't installed` line
+during the derivative build was informational; the default builder
+completed the build regardless.
+
+**Learned:**
+
+- A login page returning 200 proves *a* Jenkins is up — not *which* image
+  it runs. `docker inspect --format '{{.Config.Image}}'` is one command;
+  guessing is many.
+- Recreating a container under the same name requires removing the old
+  one first. Volume data makes that safe; that's the entire point of
+  volumes.
+- Package-installed ≠ binary-present. `dpkg -L` is the receipt; read it
+  before theorising about PATH.
+- Naming files consistently (`.yml`, fixed container names, fixed credential
+  IDs) is not pedantry — every mismatch above cost a round-trip.
+
+**State at phase end:** Jenkins healthy on `192.168.0.50:8080`, Docker CLI
+functional inside it over the group-mapped socket, Docker Hub credential
+stored, `mc-server-ci` job created with the scout Jenkinsfile written.
+Next: prove the checkout loop green, then grow the Jenkinsfile into the
+real build→scan→smoke→push pipeline (Phase 7), and only then EC2 (Phase 8).
+
 ---
 
 ## 6. Mistakes index
@@ -448,16 +680,26 @@ commit + docs sync pending at the next admin pass.
 | 2 | Ran `docker run hello-world` before joining the `docker` group → `permission denied while trying to connect to the docker API at unix:///var/run/docker.sock` | `sudo usermod -aG docker sarthak`, then a fresh login (group lists are read at process creation) | 0 |
 | 3 | First `docker build` failed at Step 8: `groupadd: GID '1000' already exists` (exit 4) — the Temurin base ships a default `ubuntu` user/group at 1000 | Removed the unused `ubuntu` account inside the image (`userdel -r ubuntu`, tolerant `groupdel`), then created `minecraft` at 1000; rebuilt from cache | 2 |
 | 4 | `.env` contained `JAVA_EXTRA_OPTS=Djava.net.preferIPv6Addresses=true` — missing the leading hyphen every `-D` JVM flag requires | Caught by the pre-run verification grep (before any container start); fixed in nano to `-Djava...` and re-grepped | 3 |
+| 5 | First run crash-looped: `Unable to access jarfile paper.jar` — the jar baked at `/data/paper.jar` was shadowed by the bind mount over `/data` | Relocated the jar to `/opt/paper.jar` (mount-proof), entrypoint launches the absolute path, rebuilt (`af624f0a5a77`) | 4 |
+| 6 | Paperclip Mojang download failed `Network is unreachable` — container Java preferred IPv6 (host flag) into Docker's IPv4-only bridge | Proven by elimination (in-container `curl` reached the CDN); removed the flag from the ThinkPad `.env`, Docker NATs outbound over host IPv4 | 4 |
+| 7 | RCON disabled on first boot (`No rcon password set`) — replace-only `sed` had no `rcon.password=` line to match, since Paper generates it after the entrypoint ran | Grep-check then replace-or-append in the entrypoint; recreated and confirmed `RCON running on 0.0.0.0:25575` with no WARN | 4 |
+| 8 | `docker compose attach` console was output-only (non-TTY): `op Aquyth` never reached Paper, `Ctrl+P Ctrl+Q` echoed as literals; `Ctrl+C` SIGINT'd Paper (graceful stop, all chunks saved) | Op granted by writing `ops.json` (UUID from the join log) into the volume while stopped; `docker compose stop` is the deliberate shutdown path | 4 |
+| 9 | `docker compose up` failed: `Conflict. The container name "/jenkins" is already in use by container "6aa53663..."` — the original Jenkins still occupied the name/port 8080 | `docker rm -f jenkins` first, then `docker compose up -d`; home-volume data unaffected | 6 |
+| 10 | Derivative Jenkins image rebuilt and login page returned 200, yet `docker` was still `not found` inside — looked healthy, was the wrong (or incomplete) box | `docker inspect --format '{{.Config.Image}}'` proved which image ran; `dpkg -L` proved the missing piece was the binary itself | 6 |
+| 11 | `apt-get install docker.io` succeeded (`ii`, 26.1.5+dfsg1...) but no `bin/docker` existed — Debian splits the CLI into `docker-cli` | Added `docker-cli` to the derivative Dockerfile install line; rebuilt, recreated, `docker --version` answered from inside Jenkins | 6 |
+| 12 | `docker-compose.yaml` created but commands addressed `docker-compose.yml`; running `-f deploy/jenkins/...` from inside `deploy/jenkins/` doubled the path | Renamed to `.yml`; simplified to `cd` into the folder and plain `docker compose up` | 6 |
 
 ---
 
 ## 7. Open items
 
-- [ ] First run + persistence proof — Phase 4, next
+- [x] First run + persistence proof — Phase 4: runs healthy, TPS 20/20/19.9, edit-survival proven
+- [x] Publish the image to a private Docker Hub repo — Phase 5: `aquyth/mc-paper:26.3-273`, 169 MB compressed / 602 MB local, pull-back proof after deleting both local tags
+- [x] Jenkins controller on the ThinkPad — Phase 6: derivative image (`deploy/jenkins/`), LAN-only 8080, Docker CLI verified inside, Docker Hub credential stored (ID `dockerhub`), job `mc-server-ci` created
+- [ ] Grow the Jenkinsfile beyond the checkout proof: lint → build → Trivy → smoke test → push, poll-SCM trigger — Phase 7, next
 - [x] Seed configs, entrypoint, healthcheck, Compose — Phase 3, image rebuilt as `173f14f9f6fc`
-- [ ] Commit + push the Phase 3 files (`Dockerfile` modified, `config/`, `scripts/`, `docker-compose.yml` new) and the updated docs from the ThinkPad repo
+- [ ] Commit + push the Phase 4 fixes, Phase 5/6 code (`deploy/jenkins/`), the scout Jenkinsfile, and these docs from the ThinkPad repo
 - [x] Repo skeleton — Phase 1, commit `206c93e` pushed to `aquyth/mc-server`
-- [ ] Copy the updated `README.md` / `BUILD-LOG.md` to the ThinkPad repo and commit them
 - [ ] Regenerate the GitHub PAT before its 90-day expiry, then update the credential where it's stored on the ThinkPad
 - [x] Install Docker + Compose on the ThinkPad — 2026-12-05
 - [x] Add `sarthak` to the `docker` group — 2026-12-05
@@ -477,8 +719,12 @@ Screenshots, pipeline runs, and measured numbers. Filled in from Phase 11.
 | Public repo + first commit `206c93e` | https://github.com/aquyth/mc-server |
 | Successful build + `docker images` (602 MB) + `id` verification | Terminal screenshots, captured Phase 2 (filed Phase 11) |
 | Phase 3 rebuild (`173f14f9f6fc`, Steps 12–14) + `compose config valid` | Terminal output, captured Phase 3 (filed Phase 11) |
+| First-run logs: `Done (27.887s)`, crash-loop → `/opt/paper.jar: OK` rebuild, RCON fixed line | Terminal output + screenshots, captured Phase 4 (filed Phase 11) |
+| In-game: Aquyth spawned, advancements `[Acquire Hardware]`…`[The Cutest Predator]`, TPS 20/20/19.9 | Screenshots, captured Phase 4 (filed Phase 11) |
 | Architecture diagram | README.md |
-| Jenkins green pipeline | TODO |
+| Private image `aquyth/mc-paper:26.3-273`, 169 MB on Hub / 602 MB local, pull-back after deleting both local tags | Docker Hub + terminal output, captured Phase 5 (filed Phase 11) |
+| Jenkins login page `200` on `192.168.0.50:8080`, `docker --version` inside Jenkins, plugin set verified | Browser + terminal, captured Phase 6 (filed Phase 11) |
+| Jenkins green pipeline | TODO — checkout proof next, full pipeline Phase 7 |
 | Trivy scan output | TODO |
 | `docker ps` on EC2 | TODO |
 | In-game join screen | TODO |

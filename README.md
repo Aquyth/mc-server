@@ -5,9 +5,9 @@ builds and security-scans the image, publishes it to a private Docker Hub regist
 and deploys it to a separate EC2 host with healthcheck-gated rollout and automatic
 rollback.
 
-> **Status:** work in progress — Phase 3 of 13 complete (entrypoint, seed
-> configs and Compose wired; image rebuilt and config-validated, first run
-> pending in Phase 4).
+> **Status:** work in progress — Phases 5–6 of 13 complete (image published
+> to private Docker Hub; Jenkins controller running on the ThinkPad with
+> Docker-in-Jenkins verified). Phase 7 builds the pipeline stages.
 > Sections marked _TBD_ are filled in as the project
 > reaches them. See [BUILD-LOG.md](BUILD-LOG.md) for the decision trail and
 > the mistakes.
@@ -50,7 +50,7 @@ The image is built once and promoted. It is never rebuilt on the production host
 | Server | Paper 26.3 **build 273** (pinned, SHA-256 verified), Java 25 | Minecraft server software. The container pins 273 fresh at project start; the pre-existing native server on build 205 is untouched and out of scope. |
 | Packaging | Docker, single-stage image, non-root user, pinned + checksum-verified jar | Immutable artifact |
 | Registry | Docker Hub (private) | Artifact storage between build and deploy |
-| CI | Jenkins (self-hosted, LTS on JDK 21) | Build → scan → smoke test → publish |
+| CI | Jenkins (self-hosted, LTS on JDK 21), derivative image with Docker CLI | Build → scan → smoke test → publish. Controller at `192.168.0.50:8080` (LAN only), poll-SCM, Docker Hub credential stored in Jenkins |
 | CD | Jenkins over SSH | Pull and restart on production |
 | Security | Trivy, hadolint, shellcheck | CVE scan, Dockerfile lint, shell lint |
 | Host | Ubuntu Server 26.04 LTS, systemd | Runtime |
@@ -60,12 +60,13 @@ The image is built once and promoted. It is never rebuilt on the production host
 
 ## Repository layout
 
-Present after Phase 3:
+Present after Phase 6:
 
 ```
 .
-├── Dockerfile            # Java 25 base, pinned+verified Paper jar, non-root user, entrypoint (Phases 2-3)
+├── Dockerfile            # Java 25 base, pinned+verified Paper jar at /opt, non-root user, entrypoint (Phases 2-4)
 ├── docker-compose.yml    # staging wiring: LAN bind 25566, volume, 6.5G limit, healthcheck (Phase 3)
+├── Jenkinsfile           # checkout-proof scout pipeline; real stages in Phase 7
 ├── .gitignore            # keeps state and secrets out of Git history
 ├── .dockerignore         # keeps state and secrets out of the Docker build context
 ├── .env.example          # blank-form template for the real, gitignored .env
@@ -75,20 +76,22 @@ Present after Phase 3:
 │   ├── eula.txt          # Mojang EULA accepted (seed, copied on first run)
 │   └── server.properties # tuned seed: view 12, sim 10, RCON on, whitelist off
 ├── scripts/
-│   ├── entrypoint.sh     # copy-if-missing seeding, RCON injection, exec java (5G + Aikar flags)
+│   ├── entrypoint.sh     # copy-if-missing seeding, RCON injection (append-if-missing), exec java (5G + Aikar flags)
 │   └── healthcheck.sh    # ready = "Done (" in Paper's log
-└── deploy/               # (empty until Phase 8) cloud-init for the EC2 host
+└── deploy/
+    └── jenkins/          # derivative Jenkins controller image + Compose (Phase 6)
 ```
 
-Built artifact: `mc-paper:26.3-273-local` — 602 MB, image `173f14f9f6fc`
-after the Phase 3 rebuild. Jar SHA-256 verified inside the image; runs as
-UID 1000 (`minecraft`). Entrypoint and Compose are wired and validated —
-the first actual run is Phase 4.
+Published artifact: **`aquyth/mc-paper:26.3-273`** (private Docker Hub) —
+602 MB unpacked / 169 MB compressed, jar SHA-256 verified, runs as UID
+1000 (`minecraft`). Proven end-to-end in Phase 4: joined, played,
+advancements earned, TPS 20/20/19.9, config-edit survival and reboot
+recovery demonstrated (Phase 5).
 
 Added by later phases:
 
 ```
-└── Jenkinsfile           # Phase 7
+└── deploy/cloud-init.yaml  # Phase 8
 ```
 
 Code and state are deliberately separate. The repository never contains a world,
@@ -100,10 +103,25 @@ build context Docker ships to the daemon before reading the Dockerfile.
 
 ## Quick start
 
-_TBD — Phase 4 in progress._ Clone the repository, copy `.env.example` to
-`.env` and fill in your own values (`IMAGE`, `RCON_PASSWORD`, and
-`JAVA_EXTRA_OPTS` — the home-network IPv6 flag `-Djava.net.preferIPv6Addresses=true`
-on the ThinkPad, empty on AWS), then `docker compose up -d`.
+```bash
+git clone https://github.com/aquyth/mc-server.git
+cd mc-server
+cp .env.example .env        # fill in IMAGE, RCON_PASSWORD, JAVA_EXTRA_OPTS
+docker build -t mc-paper:26.3-273-local .
+docker compose up -d
+docker compose logs -f      # wait for "Done (" — then join <host>:25566
+```
+
+The published image is also pullable (private repo — login required):
+`docker pull aquyth/mc-paper:26.3-273`. The Jenkins controller itself is
+rebuildable from `deploy/jenkins/` (`docker compose up -d --build` there)
+with its home at `/srv/jenkins/home`.
+
+The data directory Compose mounts must exist and be writable by UID 1000
+(`mkdir -p /srv/mc-docker/data-staging` + `chown`). On the ThinkPad,
+`JAVA_EXTRA_OPTS` stays **empty inside Docker** — the home IPv6-preference
+flag is for host Java only; the container bridge is IPv4-only, and Docker
+NATs outbound traffic over the host (proven in Phase 4).
 
 ---
 
@@ -157,6 +175,12 @@ _TBD — Phase 7._ Planned stages:
 | Seed whitelist | `white-list=false` in the seed | `white-list=true` as on the live server | A fresh volume with whitelist on and nobody listed locks out every smoke test. Enabling whitelist later is a volume-side change the seeding logic then respects. |
 | Healthcheck (v1) | Grep Paper's log for `Done (` | Port-open probe, or RCON from day one | An open port precedes world load, so port checks can lie green. `Done (` is printed exactly when joins become possible. RCON-based readiness is a recorded v2 upgrade. |
 | Staging memory | `mem_limit: 6500m` for a 5G heap | Sizing from the stale 4G figure (5500m) | Heap plus JVM non-heap overhead needs the larger ceiling. Consequence: staging and the native server cannot run simultaneously on the 8 GB ThinkPad. |
+| Jar location in image | `/opt/paper.jar` (absolute path in entrypoint) | `/data/paper.jar` beside the working directory | First run crash-looped: the bind-mounted volume over `/data` shadowed the baked-in jar. `/opt` is outside every mount, so the jar is reachable on any fresh volume on any host. |
+| IPv6 JVM flag | Host-only; removed from the container's `.env` | Carrying it into the container unchanged | Container Java preferred IPv6 into Docker's IPv4-only bridge → `Network is unreachable` on Paperclip's Mojang download. In-container `curl` proved the network itself healthy. Docker NATs outbound over host IPv4, mooting the home fault the flag was built for. |
+| RCON password injection | Grep-check, then replace-or-append in the entrypoint | Replace-only `sed` | Paper generates `rcon.password=` (empty) *after* the entrypoint runs, so replace-only silently missed on first boot — RCON disabled. Append-if-missing makes the first boot deterministic. |
+| Operator grants | `ops.json` written into the volume (UUID from the join log) | `docker compose attach` + console commands | Attach on a non-TTY container is output-only; typed commands never reach Paper. The volume is the server's memory — editing it while stopped is authoritative and restart-proof. (An accidental `Ctrl+C` in that detour produced a graceful Paper stop — all chunks saved — recorded as a finding, not a method.) |
+| Registry publishing | Private `aquyth/mc-paper:26.3-273`, manually pushed in Phase 5 as the seed artifact; token via interactive `docker login` | Public image; `docker login -p <token>` in commands | Private: the image bundles Mojang's jar. Interactive login keeps the token out of shell history and process lists. Jenkins push (Phase 7) will use the stored `dockerhub` credential instead. |
+| Jenkins packaging | Checked-in derivative image (`deploy/jenkins/`), home in `/srv/jenkins/home`, Docker CLI via `docker-cli`, socket `group_add` | Host apt install; hand-installing into the running container | Host Jenkins (Java 17/21) would fight host Java 25 and isn't reproducible. The derivative's home volume survived three recreations in this phase. Debian's `docker.io` ships the daemon only — the client is `docker-cli` (`dpkg -L` proved no `bin/docker`). |
 
 ---
 
@@ -175,12 +199,22 @@ _TBD — Phase 7._ Planned stages:
   Jenkins polling will work again.
 - **Image is 602 MB.** The Java base dominates the size (the jar is 53 MB);
   slimming it is noted future work, out of scope here.
-- **Not yet run.** The entrypoint, seed configs and Compose file are wired,
-  rebuilt (`173f14f9f6fc`) and config-validated, but the container has not been
-  started yet — first run and persistence proof are Phase 4.
 - **Healthcheck is v1.** Readiness is inferred from Paper's `Done (` log line,
   which proves the world loaded this run. It does not query the live server;
   an RCON-based check is future work.
+- **No usable container console.** `docker compose attach` on this headless
+  container is output-only — typed commands never reach Paper, and `Ctrl+C`
+  there sends SIGINT (Paper treats it as a graceful stop, but it is still an
+  accident waiting to happen). Administration goes through the volume files
+  and RCON instead.
+- **Fixes not yet committed.** The `/opt/paper.jar` relocation, the
+  entrypoint append-if-missing fix, the `.env` IPv6-flag removal, and
+  `deploy/jenkins/` are proven running on the ThinkPad but land in Git
+  with the Phase 7 admin round (together with these docs).
+- **`docker compose down` is final.** `down` *removes* the container, so
+  `restart: unless-stopped` cannot resurrect it after a reboot — `up` is
+  required. Proven by a real reboot in Phase 5; the volume (world,
+  configs, ops) is unaffected either way.
 
 ---
 
