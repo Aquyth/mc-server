@@ -12,8 +12,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL -o paper.jar "$PAPER_URL" \
-    && echo "$PAPER_SHA256  paper.jar" | sha256sum -c -
+RUN curl -fsSL -o /opt/paper.jar "$PAPER_URL" \
+    && echo "$PAPER_SHA256  /opt/paper.jar" | sha256sum -c -
 
 RUN userdel -r ubuntu \
     && (groupdel ubuntu 2>/dev/null || true) \
