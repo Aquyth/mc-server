@@ -11,8 +11,8 @@ pipeline {
 		script {
 			def hostWorkspace = env.WORKSPACE.replace('/var/jenkins_home', '/srv/jenkins/home')
 
-			sh "docker run --rm -v ${hostWorkspace}:/work hadolint/hadolint /work/Dockerfile"
-			sh "docker run --rm -v ${hostWorkspace}:/work koalaman/shellcheck /work/scripts/*.sh"
+			sh "docker run --rm -v ${hostWorkspace}:/work hadolint/hadolint hadolint /work/Dockerfile"
+			sh "docker run --rm -v ${hostWorkspace}:/work koalaman/shellcheck shellcheck /work/scripts/*.sh"
 			}
 		}
 	}
