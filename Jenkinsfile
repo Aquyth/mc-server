@@ -17,6 +17,16 @@ pipeline {
 			}
 		}
 	}
+	stage('Build') {
+	    steps {
+		script {
+			def hostWorkspace = env.WORKSPACE.replace('/var/jenkins_home', '/srv/jenkins/home')
+			def imageTag = "aquyth/mc-paper:26.3-273-${env.GIT_COMMIT.take(7)}"
+			env.IMAGE_TAG = imageTag
+			sh "docker build -f ${hostWorkspace}/Dockerfile -t ${imageTag} ${hostWorkspace}"
+			}
+		}
+	}
         stage('Hello') {
             steps {
                 echo 'Jenkins checked out the repo and found the Jenkinsfile.'
