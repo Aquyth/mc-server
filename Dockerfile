@@ -11,7 +11,9 @@ ARG PAPER_URL=https://fill-data.papermc.io/v1/objects/2279e4e07120679c8847eee245
 WORKDIR /data
 
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -f /usr/bin/pebble \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl -fsSL -o /opt/paper.jar "$PAPER_URL" \

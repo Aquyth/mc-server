@@ -1,0 +1,9 @@
+# Paper 26.3 build 273 bundles commons-compress 1.5 and plexus-utils 3.5.1.
+# These libraries are compiled inside upstream Paper's jar and cannot be patched
+# independently. Revisit when Paper publishes a newer build containing updated
+# libraries.
+CVE-2021-35515
+CVE-2021-35516
+CVE-2021-35517
+CVE-2021-36090
+CVE-2025-67030
