@@ -27,6 +27,19 @@ pipeline {
 			}
 		}
 	}
+	stage('Scan') {
+	    steps {
+		sh """
+			docker run --rm \
+			-v /var/run/docker.sock:/var/run/docker.sock \
+			aquasec/trivy:latest image \
+			--severity HIGH,CRITICAL \
+			--ignore-unfixed \
+			--exit-code 1 \
+			${env.IMAGE_TAG}
+		"""
+		}
+	}
         stage('Hello') {
             steps {
                 echo 'Jenkins checked out the repo and found the Jenkinsfile.'
