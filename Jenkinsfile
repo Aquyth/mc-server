@@ -46,6 +46,34 @@ pipeline {
                 }
             }
         }
+	stage('Smoke') {
+	    steps {
+		sh """
+		    set -eu
+		    docker rm -f mc-smoke >/dev/null 2>&1 || true
+		    rm -rf /tmp/mc-smoke-data
+		    mkdir -p /tmp/mc-smoke-data
+		    docker run -d --name mc-smoke -p 192.168.0.50:25567:25565 -e RCON_PASSWORD=smoke-test-only -v /tmp/mc-smoke-data:/data ${env.IMAGE_TAG}
+		    PASS=0
+		    for i in \$(seq 1 36); do
+			if docker logs mc-smoke 2>&1 | grep -q 'Done ('; then
+			  PASS=1
+			  break
+			fi
+			  sleep 5
+		    done
+		    if [ "\$PASS" = "1" ]; then
+			echo 'Smoke test passed: server reached Done'
+		    else
+			echo 'Smoke test FAILED: no Done line within 180s'
+			docker logs --tail=50 mc-smoke || true
+		    fi
+			docker rm -f mc-smoke >/dev/null 2>&1 || true
+			rm -rf /tmp/mc-smoke-data
+			[ "\$PASS" = "1" ]
+			"""
+		}
+	}
         stage('Hello') {
             steps {
                 echo 'Jenkins checked out the repo and found the Jenkinsfile.'
