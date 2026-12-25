@@ -75,6 +75,16 @@ pipeline {
                 """
             }
         }
+	stage('Push') {
+	    steps {
+		withCredentials([usernamePassword(credentialsId: 'dockerhub', usernameVariable: 'DH_USER', passwordVariable: 'DH_PASS')]) {
+		    sh """
+			echo "\$DH_PASS" | docker login -u "\$DH_USER" --password-stdin
+			docker push ${env.IMAGE_TAG}
+		    """
+		}
+	    }
+	}
         stage('Hello') {
             steps {
                 echo 'Jenkins checked out the repo and found the Jenkinsfile.'
