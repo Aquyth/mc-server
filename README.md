@@ -5,9 +5,11 @@ builds and security-scans the image, publishes it to a private Docker Hub regist
 and deploys it to a separate EC2 host with healthcheck-gated rollout and automatic
 rollback.
 
-> **Status:** work in progress — Phases 5–6 of 13 complete (image published
-> to private Docker Hub; Jenkins controller running on the ThinkPad with
-> Docker-in-Jenkins verified). Phase 7 builds the pipeline stages.
+> **Status:** work in progress — Phase 7 of 13 complete. The Jenkins pipeline
+> is green end-to-end (checkout → lint → build → Trivy scan → smoke test →
+> push) and self-triggers on every GitHub push via Poll SCM, publishing
+> SHA-tagged images to the private Docker Hub repo. Deployment to EC2 is
+> Phase 8.
 > Sections marked _TBD_ are filled in as the project
 > reaches them. See [BUILD-LOG.md](BUILD-LOG.md) for the decision trail and
 > the mistakes.
@@ -66,7 +68,9 @@ Present after Phase 6:
 .
 ├── Dockerfile            # Java 25 base, pinned+verified Paper jar at /opt, non-root user, entrypoint (Phases 2-4)
 ├── docker-compose.yml    # staging wiring: LAN bind 25566, volume, 6.5G limit, healthcheck (Phase 3)
-├── Jenkinsfile           # checkout-proof scout pipeline; real stages in Phase 7
+├── Jenkinsfile           # full pipeline: checkout → lint → build → scan → smoke → push (Phase 7)
+├── .hadolint.yaml        # single documented lint waiver (DL3008)
+├── .trivyignore          # five documented accepted Paper-bundled CVEs
 ├── .gitignore            # keeps state and secrets out of Git history
 ├── .dockerignore         # keeps state and secrets out of the Docker build context
 ├── .env.example          # blank-form template for the real, gitignored .env
@@ -139,18 +143,28 @@ Runtime configuration lives in `.env` (never committed). See `.env.example`.
 
 ## Deployment
 
-_TBD — Phase 7._ Planned stages:
+The `mc-server-ci` pipeline (Phases 6–7, complete) self-triggers on every
+push via **Poll SCM** (`H/5 * * * *`) — no webhooks, Jenkins stays LAN-only.
+Every image is tagged `aquyth/mc-paper:26.3-273-<gitsha7>` so any artifact
+traces to exactly one commit. Stages, as built:
 
 | Stage | Action | Gate |
 |---|---|---|
-| Lint | `hadolint`, `shellcheck` | any finding fails the build |
-| Build | `docker build` | build error |
-| Scan | `trivy image` | fixable HIGH/CRITICAL CVE |
-| Smoke test | run locally on `:25566`, wait for world load | not ready within timeout |
-| Push | publish to private Docker Hub | auth failure |
-| Deploy | SSH → `docker compose pull && up -d` | SSH/registry failure |
-| Verify | poll container health | not healthy within timeout |
-| Rollback | redeploy the previously recorded tag | runs on any failure above |
+| Checkout | `checkout scm` from the public repo (no credential needed) | clone failure |
+| Lint | `hadolint` (one documented waiver, DL3008) + `shellcheck` on both scripts, run as tool containers over the workspace mount | any finding |
+| Build | `docker build` on the host daemon via the socket, SHA-tagged | build error |
+| Scan | Trivy (`HIGH,CRITICAL`, `--ignore-unfixed`, `--exit-code 1`) as a container; `apt-get upgrade -y` patches OS CVEs in-image; unused `pebble` binary removed; Paper's 5 bundled-library CVEs accepted in `.trivyignore` with rationale | unwaived fixable finding |
+| Smoke | Boot the exact built image on a throwaway named volume, poll logs for `Done (` (180s budget); full 5G heap — the artifact as published must boot | no `Done (` in time |
+| Push | `docker push` with the stored `dockerhub` credential (`withCredentials` + `--password-stdin`) | auth failure |
+| Deploy *(Phase 8)* | SSH → `docker compose pull && up -d` on EC2 | SSH/registry failure |
+| Verify *(Phase 8)* | poll container health | not healthy within timeout |
+| Rollback *(Phase 10)* | redeploy the previously recorded tag | runs on any failure above |
+
+Docker-in-Docker note (the phase's recurring lesson): Jenkins runs in a
+container but drives the host daemon. Bind mounts are resolved by the host
+daemon (host paths required); the build context is read by the CLI inside
+Jenkins (container paths required). Each stage uses the form its resolver
+understands.
 
 ---
 
@@ -181,6 +195,11 @@ _TBD — Phase 7._ Planned stages:
 | Operator grants | `ops.json` written into the volume (UUID from the join log) | `docker compose attach` + console commands | Attach on a non-TTY container is output-only; typed commands never reach Paper. The volume is the server's memory — editing it while stopped is authoritative and restart-proof. (An accidental `Ctrl+C` in that detour produced a graceful Paper stop — all chunks saved — recorded as a finding, not a method.) |
 | Registry publishing | Private `aquyth/mc-paper:26.3-273`, manually pushed in Phase 5 as the seed artifact; token via interactive `docker login` | Public image; `docker login -p <token>` in commands | Private: the image bundles Mojang's jar. Interactive login keeps the token out of shell history and process lists. Jenkins push (Phase 7) will use the stored `dockerhub` credential instead. |
 | Jenkins packaging | Checked-in derivative image (`deploy/jenkins/`), home in `/srv/jenkins/home`, Docker CLI via `docker-cli`, socket `group_add` | Host apt install; hand-installing into the running container | Host Jenkins (Java 17/21) would fight host Java 25 and isn't reproducible. The derivative's home volume survived three recreations in this phase. Debian's `docker.io` ships the daemon only — the client is `docker-cli` (`dpkg -L` proved no `bin/docker`). |
+| Pipeline trigger | Poll SCM `H/5 * * * *`, proven self-triggering | Manual Build Now only; webhooks | Manual builds don't demonstrate automation. Webhooks need an inbound path, which would expose Jenkins — polling costs minutes of latency, zero exposure. |
+| Dockerfile lint waivers | `DL3008` waived in `.hadolint.yaml` with rationale; `DL4006` (pipefail) and `DL3066` (numeric UID) fixed in the Dockerfile | Pinning apt versions; waiving everything | Exact apt versions vanish from distro repos and break rebuilds — we pin base image, Paper SHA-256, and image tag. The other two findings were real and got real one-line fixes. |
+| Vulnerability gate | Trivy HIGH/CRITICAL `--ignore-unfixed`; OS patched via `apt-get upgrade -y`; unused `pebble` deleted; Paper's 5 bundled CVEs in `.trivyignore` as documented accepted risk | Fail on all findings; no scanning | Findings decomposed by owner instead of one blanket rule: ours (patched/removed in-image) vs upstream Paper's (cannot patch; rationale + revisit trigger written down, review on next Paper bump). |
+| Smoke test | Named throwaway volume (chown 1000 one-off), full 5G heap, LAN-bound spare port `:25567`, **disposable** RCON password (lives ≤3 min, throwaway world, empty whitelist) | Staging volume; downsized heap; stored secret for a 3-minute server | The scan proves the image is clean-side safe; only a boot proves it boots — as published, hence full heap. Bind-mount `/tmp` data died root-owned (the Docker-in-Docker path lesson); a named volume is daemon-private and cleanup-proof. |
+| Pipeline credentials | Docker Hub PAT only as Jenkins credential `dockerhub`, injected via `withCredentials` + `--password-stdin`; **no GitHub credential** (public repo clones anonymously) | Tokens in the Jenkinsfile; `docker login -p` | Secrets exist in the pipeline scope for one stage only, never in code, history, or process lists. An unneeded credential is attack surface without benefit. |
 
 ---
 
@@ -208,9 +227,20 @@ _TBD — Phase 7._ Planned stages:
   accident waiting to happen). Administration goes through the volume files
   and RCON instead.
 - **Fixes not yet committed.** The `/opt/paper.jar` relocation, the
-  entrypoint append-if-missing fix, the `.env` IPv6-flag removal, and
-  `deploy/jenkins/` are proven running on the ThinkPad but land in Git
-  with the Phase 7 admin round (together with these docs).
+  entrypoint append-if-missing fix, the `.env` IPv6-flag removal,
+  `deploy/jenkins/`, the pipeline files (`.hadolint.yaml`, `.trivyignore`,
+  Jenkinsfile) and these docs are proven on the ThinkPad but land in Git
+  with the next admin round.
+- **One 5G JVM at a time.** Jenkins (~0.5G resident) + a 5G-heap server ≈
+  6.3G of 7.15G usable on the ThinkPad. Pipeline runs imply staging is
+  stopped; the native server and staging never run together.
+- **Trivy DB re-downloads every scan.** The scanner runs `--rm`, so its
+  ~1.1 GB of vulnerability/Java databases download fresh each run (~3 min).
+  A persistent cache volume is the recorded improvement; correctness
+  (fresh data) is unaffected.
+- **Five accepted Paper CVEs.** `commons-compress`/`plexus-utils` findings
+  inside Paper 273's jar are waived in `.trivyignore` with rationale —
+  revisit on the next Paper build bump. Everything else gates red.
 - **`docker compose down` is final.** `down` *removes* the container, so
   `restart: unless-stopped` cannot resurrect it after a reboot — `up` is
   required. Proven by a real reboot in Phase 5; the volume (world,

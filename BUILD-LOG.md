@@ -3,7 +3,7 @@
 > Taking a working native Paper server, containerizing it, and building a real
 > CI/CD pipeline around it — without ever touching the live world.
 
-**Status:** Phase 6 of 13 complete — image published to private Docker Hub (Phase 5); Jenkins running on the ThinkPad with Docker-in-Jenkins verified (Phase 6); pipeline job next (Phase 7)
+**Status:** Phase 7 of 13 complete — Jenkins pipeline green end-to-end (checkout → lint → build → Trivy scan → smoke test → push); SHA-tagged images publishing to private Docker Hub; EC2 deployment next (Phase 8, one sitting)
 **Started:** 2026-12-05
 **Author:** sharm
 **Repository:** https://github.com/aquyth/mc-server (public)
@@ -98,6 +98,11 @@ Terms I actually had to learn, in my own words. Grows every phase.
 | **Derivative image** | A new image built `FROM` an existing one to add a tool — here Jenkins + `docker.io`/`docker-cli`. Rebuilding it from its checked-in Dockerfile + Compose reproduces the identical controller on any machine; installing by hand inside a running container would vanish on the next rebuild. |
 | **`docker.io` vs `docker-cli` (Debian)** | On Debian/Ubuntu the `docker.io` package ships the daemon; the `docker` *client* binary lives in the separate `docker-cli` package. Installing the daemon package alone leaves `docker: command not found` — proven by `dpkg -L` listing no `bin/docker` file. |
 | **Socket group / `group_add`** | `/var/run/docker.sock` is group-owned (GID 108 on the ThinkPad). A container user needs that group to talk to the daemon; Compose's `group_add` grants it per-container without baking host GIDs into the image. |
+| **Poll SCM** | Jenkins asking GitHub every ~5 min (`H/5 * * * *` — `H` spreads the minute across jobs) "did HEAD move?" Trigger needs zero inbound access, so Jenkins stays LAN-only. Webhooks remain the documented faster alternative, rejected for the exposure they require. |
+| **Docker-in-Docker paths** | Jenkins runs *in* a container but drives the *host* daemon over the socket. Anything the daemon resolves (bind mounts) needs host paths (`/srv/jenkins/home/...`); anything the CLI inside Jenkins reads (build context) needs container paths (`/var/jenkins_home/...`). Same folder, two addresses — confusing every stage until named once. |
+| **Groovy string escaping** | Jenkins `sh """..."""` passes through two parsers. Groovy strips one layer of backslash, so the shell receives a literal `\` only when the file shows `\\`; `${...}` interpolates in `"""` but not in `'''`. Every mysteriously-empty variable in this phase was one of these two rules. |
+| **Smoke test** | Running the exact built image briefly, polling its own log for `Done (`, always cleaning up. A clean vulnerability scan proves the image is *safe*, not that it *boots* — the smoke test is the only stage that knows the difference. |
+| **Accepted risk (documented)** | A finding you knowingly waive with a written rationale, scope, and review trigger — vs. silently ignoring it. Paper's five bundled-library CVEs live in `.trivyignore` with the reasoning in the file itself. |
 
 ---
 
@@ -136,6 +141,12 @@ Terms I actually had to learn, in my own words. Grows every phase.
 | Jenkins image strategy | Checked-in derivative image (`deploy/jenkins/`: Dockerfile + Compose), home in `/srv/jenkins/home` | `apt install jenkins` on the host, or hand-installing tools into the running container | Host apt would fight the host's Java 25 (Jenkins wants 17/21) and is unreproducible. A derivative image is rebuildable anywhere from two files, and the home volume survived three container recreations during this very phase — admin user, plugins, and history intact throughout. |
 | Docker access from Jenkins | Socket mounted **plus** `group_add` for the socket's GID (108), CLI from `docker-cli` | Socket mount alone; or a remote daemon over TCP | The official Jenkins image has no Docker CLI, and the socket is group-restricted — both halves are needed. TCP daemon exposure (2375) is root-equivalent and constantly scanned; the mounted socket never leaves the host. The residual risk (socket ≈ root on this host) is accepted deliberately for a dedicated LAN-only server and stated in the README rather than hidden. |
 | Jenkins network exposure | Bound to `192.168.0.50:8080` (LAN only), poll-SCM instead of webhooks | Public 8080 for GitHub webhooks | An internet-facing Jenkins is among the most cryptomined services in existence. Polling every 5 minutes (`H/5`) costs a few minutes' delay and zero inbound exposure. |
+| Pipeline trigger | Poll SCM `H/5 * * * *` — proven self-triggering builds | Manual Build Now only | Manual builds teach nothing about automation. Poll closes the loop (push → notice → build → green) with zero inbound exposure; the webhook+tunnel upgrade is documented, not taken. |
+| Build path (Docker-in-Docker) | Context from Jenkins' own workspace (`env.WORKSPACE`); mounts translated to host paths, stage by stage | One path form everywhere | `docker build`'s CLI reads the context *inside Jenkins* — host paths there fail `path not found`. Bind mounts are resolved by the *host daemon* — container paths there mount empty dirs. Verbatim lesson: ask who resolves the path before choosing its form. |
+| Lint gate scope | hadolint (with one documented waiver, DL3008) + shellcheck, kept after a false "remove it" detour | Dropping lint entirely | Lint is seconds-cheap and caught real issues (missing `pipefail`, named-vs-numeric user). DL3008 waived with rationale in `.hadolint.yaml`: pinning apt versions breaks rebuilds (versions vanish from repos); we pin base, jar SHA, and image tag instead. |
+| Trivy gate | HIGH/CRITICAL + `--ignore-unfixed` + `--exit-code 1`, run as a container; OS patched via `apt-get upgrade -y`; unused `/usr/bin/pebble` deleted from the image; Paper's 5 bundled CVEs accepted in `.trivyignore` with rationale | Failing on every finding, or not scanning at all | 16 HIGH findings decomposed into three owners: Ubuntu OS (fixed in-image), pebble binary (unused — removed), Paper's libraries (upstream's, unfixable by us). Each got its correct response instead of one blanket behaviour. |
+| Smoke test credentials | Disposable `RCON_PASSWORD=smoke-test-only` inline in the stage | Jenkins-stored credential for a throwaway password | The server lives ≤3 minutes, on a LAN-bound spare port, with an empty whitelist and a throwaway volume. Generating/storing a "real" secret for it adds machinery without adding safety. The rationale is recorded here and in the stage's commit — accepted risk, eyes open. (The Docker Hub PAT, by contrast, is a stored Jenkins credential injected via `withCredentials` + `--password-stdin`, never in code.) |
+| Smoke test heap | Full published 5G heap | Downsized smoke heap for coexistence | The smoke test proves *the artifact as published* boots. Downsizing would test a different configuration than production. Consequence documented: pipeline runs imply `mc-staging` stopped (one 5G JVM per 8 GB box). |
 
 ---
 
@@ -670,6 +681,119 @@ stored, `mc-server-ci` job created with the scout Jenkinsfile written.
 Next: prove the checkout loop green, then grow the Jenkinsfile into the
 real build→scan→smoke→push pipeline (Phase 7), and only then EC2 (Phase 8).
 
+### 2026-12-20 → 25 — Phase 7: the pipeline, grown stage by stage
+
+**Why:** a factory, not a terminal. Every manual command from Phases 2–5
+had to become a Jenkins stage that runs identically, unattended, from a
+GitHub push — grown one proven stage at a time so each new failure had
+exactly one new suspect.
+
+**Checkout loop + Poll SCM (Steps 112–117).** Stored the Docker Hub PAT as
+Jenkins credential `dockerhub` (username-with-password; the public GitHub
+repo deliberately gets *no* credential — anonymous clone needs nothing).
+Created job `mc-server-ci` as a Pipeline-from-SCM job with a scout
+Jenkinsfile (`echo` + `ls -la`) — first green build proved GitHub → Jenkins
+workspace → stage output. Then armed **Poll SCM `H/5 * * * *`** and proved
+it: a comment-only push produced a self-triggered build within one poll
+cycle, hands off. ("Started by user" never appeared.)
+
+**Lint (build #9's 6s green).** Added `hadolint` + `shellcheck` as ephemera
+containers over the mounted workspace. The path trilogy began here:
+bind mounts are resolved by the **host daemon**, Jenkins' workspace path
+(`/var/jenkins_home/...`) means nothing there — `--work` mounted an empty
+directory and hadolint reported `Dockerfile: does not exist`. Fix: translate
+to the host path (`env.WORKSPACE.replace(...)`) for daemon-resolved mounts.
+Hadolint then produced three findings, each treated on merit:
+
+- `DL4006` missing `pipefail` on the checksum pipe → **real fix**:
+  `SHELL ["/bin/bash", "-o", "pipefail", "-c"]` (verified: `/opt/paper.jar: OK`
+  still passes with pipefail active, local rebuild `0bdf63aaea8b`).
+- `DL3066` named user → `USER 1000` (numeric; verified with `--entrypoint id`).
+- `DL3008` pin apt versions → **documented waiver** in `.hadolint.yaml`:
+  exact apt versions vanish from distro repos; we pin base image, Paper
+  SHA-256, and image tag instead. Local lint clean thereafter.
+- A wrong turn, recorded: I misread the owner's "remove the stage"
+  musing as a decision and removed Lint; the owner corrected it — Lint
+  stays. Scout heartbeat (`Hello`) later retired the same scrutiny.
+
+Shellcheck's first run then exposed image-entrypoint semantics: the
+`koalaman/shellcheck` image already *is* `shellcheck`, so passing
+`shellcheck` again made it open a file named `shellcheck`; and the
+unexpanded `*.sh` glob reached it literally. Fix: drop the duplicated
+tool name, call the image's own entrypoint with absolute per-script paths.
+Lint green, build **#9**, screenshot-worthy.
+
+**Build.** SHA-tagged image `aquyth/mc-paper:26.3-273-<gitsha7>`, tag stashed
+in `env.IMAGE_TAG` for later stages. The path trilogy's second act: the CLI
+inside Jenkins reads the context, so `docker build` needed **Jenkins'**
+workspace path — the host translation failed `path "/srv/..." not found`.
+(And the `DEPRECATED: legacy builder` warning: informational, ignored.)
+Build green from cache on the host daemon — Jenkins driving Docker over the
+socket, end to end.
+
+**Scan (Trivy).** Run as the official `aquasec/trivy` container over the
+socket, `--severity HIGH,CRITICAL --ignore-unfixed --exit-code 1`, against
+`env.IMAGE_TAG`. First run: **16 HIGH, 0 CRITICAL**, three owners —
+Ubuntu OS 6 (glibc/shadow), pebble Go binary 5, Paper's bundled Java
+libraries 5. Pulling a fresh Temurin base changed nothing (their tag
+hadn't republished), so:
+
+- OS: fixed in-image by adding `apt-get upgrade -y` to the Dockerfile apt
+  layer → Ubuntu row **6 → 0** on rescan.
+- Pebble: unused in this image (Canonical's service manager, Temurin
+  ships it) → `rm -f /usr/bin/pebble` → **5 → 0**, report row gone.
+- Paper jar: `commons-compress` 1.5 and `plexus-utils` 3.5.1 compiled
+  *into* Paper 273 — not ours to patch. **Accepted risk, documented** in
+  `.trivyignore` (five CVEs, rationale + revisit trigger in the file),
+  mounted into the scanner with `--ignorefile`, gated scan clean. The
+  red-then-green Stage View (#5–#8 red, #9 green) is the evidence trail.
+
+**Smoke.** Design decisions recorded above (full 5G heap, disposable RCON
+password, `/tmp` throwaway volume — later corrected to a named volume).
+First run failed exactly as a smoke test should: the entrypoint's seed copy
+died `cp: cannot create regular file '/data/eula.txt': Permission denied`.
+Root cause, the trilogy's third act: the data dir was created *inside
+Jenkins*, but the daemon resolved the bind mount on the host — root-owned
+auto-created folder, UID 1000 refused. My own draft had also shipped two
+further bugs (Groovy interpolation swallowing `${IMAGE_TAG}` in
+triple-single-quotes; a needless workspace mount) caught by pre-commit
+review. Fix: named volume `mc-smoke-data` (daemon-side, no path
+translation), one-off `--user root chown 1000:1000`, poll `docker logs` for
+`Done (` up to 180s, cleanup on both paths, exit-code verdict. Green.
+
+**Push.** `withCredentials` injects `dockerhub` into scope only for the
+stage; `docker login --password-stdin` (never `-p`); push of the same
+`${env.IMAGE_TAG}` the scan and smoke stages consumed. Green with digest.
+**Pipeline complete**: Checkout → Lint → Build → Scan → Smoke → Push, every
+run poll-triggered, every image traceable to one commit SHA.
+
+**RAM incident, mid-phase.** `htop` flooded red: 6.28G/7.15G used with four
+identical `-Xms5G` JVM lines. Evidence (`docker ps` + `systemctl status`)
+showed exactly one Minecraft JVM (staging, healthy) — the dupes were
+namespace views; native server `inactive`. The real lesson stands anyway:
+Jenkins (~0.5G resident) + one 5G JVM ≈ 6.3G of 7.15G usable. Owner stopped
+staging during pipeline work; smoke runs at full heap by design.
+
+**Learned:**
+
+- In Docker-in-Docker pipelines, always ask *who resolves this path* — the
+  CLI inside Jenkins (build context, container paths) or the host daemon
+  (mounts, host paths). Wrong answer = empty mounts and phantom missing
+  files, the phase's recurring villain.
+- Jenkinsfile `sh` is two parsers deep. Groovy eats one backslash layer and
+  interpolates `${...}` inside `"""` only. Every empty-variable mystery in
+  this phase was one of those two rules.
+- A scan gate is a *policy*, not a scanner. Decompose findings by owner
+  (base/OS → patch in Dockerfile; unused binary → delete; upstream jar →
+  document and revisit), or the gate either cries wolf or gets deleted.
+
+**State at phase end:** pipeline green end-to-end, images publishing
+SHA-tagged to the private repo from poll-triggered builds alone. `Hello`
+scout stage removal and the final green screenshot belong to the closing
+admin round. ThinkPad working tree: Jenkinsfile (6 stages), `.hadolint.yaml`,
+`.trivyignore`, Dockerfile (pipefail, USER 1000, apt upgrade, pebble
+removal) — commit discipline maintained per stage throughout.
+
 ---
 
 ## 6. Mistakes index
@@ -688,6 +812,10 @@ real build→scan→smoke→push pipeline (Phase 7), and only then EC2 (Phase 8)
 | 10 | Derivative Jenkins image rebuilt and login page returned 200, yet `docker` was still `not found` inside — looked healthy, was the wrong (or incomplete) box | `docker inspect --format '{{.Config.Image}}'` proved which image ran; `dpkg -L` proved the missing piece was the binary itself | 6 |
 | 11 | `apt-get install docker.io` succeeded (`ii`, 26.1.5+dfsg1...) but no `bin/docker` existed — Debian splits the CLI into `docker-cli` | Added `docker-cli` to the derivative Dockerfile install line; rebuilt, recreated, `docker --version` answered from inside Jenkins | 6 |
 | 12 | `docker-compose.yaml` created but commands addressed `docker-compose.yml`; running `-f deploy/jenkins/...` from inside `deploy/jenkins/` doubled the path | Renamed to `.yml`; simplified to `cd` into the folder and plain `docker compose up` | 6 |
+| 13 | Hadolint in Jenkins: `Dockerfile: withBinaryFile: does not exist` — bind mount source was Jenkins' container path, empty on the host | Translated workspace to the host path for daemon-resolved mounts | 7 |
+| 14 | `docker build` in Jenkins: `unable to prepare context: path "/srv/..." not found` — the CLI inside Jenkins reads the context, it needs its own workspace path | Build (and only the build) switched back to `env.WORKSPACE` | 7 |
+| 15 | ShellCheck image invoked as `shellcheck shellcheck *.sh` → `openBinaryFile: does not exist`, glob unexpanded | Dropped the duplicated tool name; absolute per-script paths, image's own entrypoint does the work | 7 |
+| 16 | Smoke test timed out 180s: `cp: cannot create regular file '/data/eula.txt': Permission denied` — data dir created inside Jenkins, bind-mounted root-owned on the host | Named volume + one-off root `chown 1000:1000` before boot; cleanup removes the volume on both paths | 7 |
 
 ---
 
@@ -696,7 +824,9 @@ real build→scan→smoke→push pipeline (Phase 7), and only then EC2 (Phase 8)
 - [x] First run + persistence proof — Phase 4: runs healthy, TPS 20/20/19.9, edit-survival proven
 - [x] Publish the image to a private Docker Hub repo — Phase 5: `aquyth/mc-paper:26.3-273`, 169 MB compressed / 602 MB local, pull-back proof after deleting both local tags
 - [x] Jenkins controller on the ThinkPad — Phase 6: derivative image (`deploy/jenkins/`), LAN-only 8080, Docker CLI verified inside, Docker Hub credential stored (ID `dockerhub`), job `mc-server-ci` created
-- [ ] Grow the Jenkinsfile beyond the checkout proof: lint → build → Trivy → smoke test → push, poll-SCM trigger — Phase 7, next
+- [x] Grow the Jenkinsfile beyond the checkout proof: lint → build → Trivy → smoke test → push, poll-SCM trigger — Phase 7 complete, pipeline green end-to-end
+- [ ] Remove the scout `Hello` stage and take the final all-green Stage View screenshot — Phase 7 closing admin
+- [ ] Provision EC2 (ap-south-1, `m7i-flex.large`, cloud-init, SG, EIP) and first manual deploy — Phase 8, next, one sitting
 - [x] Seed configs, entrypoint, healthcheck, Compose — Phase 3, image rebuilt as `173f14f9f6fc`
 - [ ] Commit + push the Phase 4 fixes, Phase 5/6 code (`deploy/jenkins/`), the scout Jenkinsfile, and these docs from the ThinkPad repo
 - [x] Repo skeleton — Phase 1, commit `206c93e` pushed to `aquyth/mc-server`
@@ -724,8 +854,9 @@ Screenshots, pipeline runs, and measured numbers. Filled in from Phase 11.
 | Architecture diagram | README.md |
 | Private image `aquyth/mc-paper:26.3-273`, 169 MB on Hub / 602 MB local, pull-back after deleting both local tags | Docker Hub + terminal output, captured Phase 5 (filed Phase 11) |
 | Jenkins login page `200` on `192.168.0.50:8080`, `docker --version` inside Jenkins, plugin set verified | Browser + terminal, captured Phase 6 (filed Phase 11) |
-| Jenkins green pipeline | TODO — checkout proof next, full pipeline Phase 7 |
-| Trivy scan output | TODO |
+| Jenkins pipeline Stage View: build #9 (Lint fix) and later full-train greens; builds #5–#8 red history | Screenshots, captured Phase 7 (filed Phase 11) |
+| Trivy scan: 16 HIGH decomposed (6 OS → patched via apt upgrade, 5 pebble → binary removed, 5 Paper-bundled → `.trivyignore` accepted risk); final gated scan clean | Stage output, captured Phase 7 (filed Phase 11) |
+| Smoke stage green (named volume + chown fix) and Push digest line | Stage output, captured Phase 7 (filed Phase 11) |
 | `docker ps` on EC2 | TODO |
 | In-game join screen | TODO |
 | Deploy duration | TODO |
