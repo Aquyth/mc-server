@@ -1,0 +1,47 @@
+#cloud-config
+package_update: true
+package_upgrade: true
+packages:
+  - docker.io
+  - docker-compose-v2
+  - ufw
+
+users:
+  - name: deploy
+    uid: 1000
+    groups: [sudo, docker]
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMNfJSZMNzWhhyC+qMZM1OAq1JiGM7hLcg4T9VTVvpJb mc-deploy-ec2
+
+write_files:
+  - path: /opt/minecraft-app/docker-compose.yml
+    permissions: "0644"
+    content: |
+      services:
+        minecraft:
+          image: ${IMAGE}
+          container_name: mc-production
+          restart: unless-stopped
+          init: true
+          stop_grace_period: 120s
+          ports:
+            - "25565:25565"
+          environment:
+            RCON_PASSWORD: ${RCON_PASSWORD}
+            JAVA_EXTRA_OPTS: ${JAVA_EXTRA_OPTS:-}
+          volumes:
+            - /srv/minecraft:/data
+          mem_limit: 6500m
+          healthcheck:
+            test: ["CMD-SHELL", "/opt/scripts/healthcheck.sh"]
+            interval: 10s
+            timeout: 5s
+            retries: 12
+            start_period: 60s
+
+runcmd:
+  - systemctl enable --now docker
+  - mkdir -p /opt/minecraft-app
+  - echo "cloud-init provisioning complete" >> /var/log/cloud-init-done.log
