@@ -85,5 +85,45 @@ pipeline {
 		}
 	    }
 	}
+	stage('Deploy') {
+            steps {
+                sshagent(['ec2-deploy-key']) {
+                    sh """
+                        set -eu
+
+                        # 1. Record current good tag as the rollback target
+                        ssh -o StrictHostKeyChecking=accept-new deploy@${env.EC2_HOST} \\
+                          'cd /opt/minecraft-app && grep "^IMAGE=" .env | cut -d= -f2- > .previous-image'
+
+                        # 2. Point .env at this build's image
+                        ssh deploy@${env.EC2_HOST} \\
+                          "cd /opt/minecraft-app && sed -i 's|^IMAGE=.*|IMAGE=${env.IMAGE_TAG}|' .env"
+
+                        # 3. Pull and start
+                        ssh deploy@${env.EC2_HOST} \\
+                          'cd /opt/minecraft-app && docker compose pull && docker compose up -d'
+
+                        # 4. Poll until healthy (max ~180s)
+                        HEALTHY=0
+                        for i in \$(seq 1 36); do
+                          STATUS=\$(ssh deploy@${env.EC2_HOST} 'docker compose -f /opt/minecraft-app/docker-compose.yml ps --format "{{.Status}}" 2>/dev/null || true')
+                          case "\$STATUS" in
+                            *healthy*) HEALTHY=1; break ;;
+                          esac
+                          sleep 5
+                        done
+
+                        if [ "\$HEALTHY" != "1" ]; then
+                          echo 'Deploy unhealthy — rolling back'
+                          ssh deploy@${env.EC2_HOST} \\
+                            'cd /opt/minecraft-app && PREV=\$(cat .previous-image) && sed -i "s|^IMAGE=.*|IMAGE=\$PREV|" .env && docker compose pull && docker compose up -d'
+                          exit 1
+                        fi
+
+                        echo "Deploy succeeded: ${env.IMAGE_TAG} is healthy"
+                    """
+                }
+            }
+        }
     }
 }
