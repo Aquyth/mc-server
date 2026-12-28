@@ -5,11 +5,13 @@ builds and security-scans the image, publishes it to a private Docker Hub regist
 and deploys it to a separate EC2 host with healthcheck-gated rollout and automatic
 rollback.
 
-> **Status:** work in progress — Phase 7 of 13 complete. The Jenkins pipeline
-> is green end-to-end (checkout → lint → build → Trivy scan → smoke test →
-> push) and self-triggers on every GitHub push via Poll SCM, publishing
-> SHA-tagged images to the private Docker Hub repo. Deployment to EC2 is
-> Phase 8.
+> **Status:** work in progress — Phase 9 of 13 complete. The pipeline now
+> deploys itself: a GitHub push self-triggers Jenkins (Poll SCM), which
+> lints, builds, scans, smoke-tests, pushes a SHA-tagged image, then SSHes
+> to EC2 (ap-south-1), swaps the tag, and verifies the container healthy —
+> build #32 green end-to-end including Deploy (24s). Rollback is implemented
+> and manually rehearsed; the live drill was deliberately skipped (see
+> Known limitations). Teardown is the final step (Phase 12).
 > Sections marked _TBD_ are filled in as the project
 > reaches them. See [BUILD-LOG.md](BUILD-LOG.md) for the decision trail and
 > the mistakes.
@@ -143,7 +145,7 @@ Runtime configuration lives in `.env` (never committed). See `.env.example`.
 
 ## Deployment
 
-The `mc-server-ci` pipeline (Phases 6–7, complete) self-triggers on every
+The `mc-server-ci` pipeline (Phases 6–9, complete) self-triggers on every
 push via **Poll SCM** (`H/5 * * * *`) — no webhooks, Jenkins stays LAN-only.
 Every image is tagged `aquyth/mc-paper:26.3-273-<gitsha7>` so any artifact
 traces to exactly one commit. Stages, as built:
@@ -156,9 +158,9 @@ traces to exactly one commit. Stages, as built:
 | Scan | Trivy (`HIGH,CRITICAL`, `--ignore-unfixed`, `--exit-code 1`) as a container; `apt-get upgrade -y` patches OS CVEs in-image; unused `pebble` binary removed; Paper's 5 bundled-library CVEs accepted in `.trivyignore` with rationale | unwaived fixable finding |
 | Smoke | Boot the exact built image on a throwaway named volume, poll logs for `Done (` (180s budget); full 5G heap — the artifact as published must boot | no `Done (` in time |
 | Push | `docker push` with the stored `dockerhub` credential (`withCredentials` + `--password-stdin`) | auth failure |
-| Deploy *(Phase 8)* | SSH → `docker compose pull && up -d` on EC2 | SSH/registry failure |
-| Verify *(Phase 8)* | poll container health | not healthy within timeout |
-| Rollback *(Phase 10)* | redeploy the previously recorded tag | runs on any failure above |
+| Deploy | SSH (`sshagent` + `ec2-deploy-key`) to EC2: record current tag to `.previous-image`, `sed` the `IMAGE=` line to this build's tag, `docker compose pull && up -d` | SSH/pull failure triggers rollback |
+| Verify | Poll `docker compose ps` for `(healthy)`, ≤180s | not healthy in budget → rollback |
+| Rollback | Restore `.previous-image`, redeploy it, exit non-zero (server recovered, build red) | Implemented and manually rehearsed; live drill deliberately skipped — see Known limitations |
 
 Docker-in-Docker note (the phase's recurring lesson): Jenkins runs in a
 container but drives the host daemon. Bind mounts are resolved by the host
@@ -200,6 +202,10 @@ understands.
 | Vulnerability gate | Trivy HIGH/CRITICAL `--ignore-unfixed`; OS patched via `apt-get upgrade -y`; unused `pebble` deleted; Paper's 5 bundled CVEs in `.trivyignore` as documented accepted risk | Fail on all findings; no scanning | Findings decomposed by owner instead of one blanket rule: ours (patched/removed in-image) vs upstream Paper's (cannot patch; rationale + revisit trigger written down, review on next Paper bump). |
 | Smoke test | Named throwaway volume (chown 1000 one-off), full 5G heap, LAN-bound spare port `:25567`, **disposable** RCON password (lives ≤3 min, throwaway world, empty whitelist) | Staging volume; downsized heap; stored secret for a 3-minute server | The scan proves the image is clean-side safe; only a boot proves it boots — as published, hence full heap. Bind-mount `/tmp` data died root-owned (the Docker-in-Docker path lesson); a named volume is daemon-private and cleanup-proof. |
 | Pipeline credentials | Docker Hub PAT only as Jenkins credential `dockerhub`, injected via `withCredentials` + `--password-stdin`; **no GitHub credential** (public repo clones anonymously) | Tokens in the Jenkinsfile; `docker login -p` | Secrets exist in the pipeline scope for one stage only, never in code, history, or process lists. An unneeded credential is attack surface without benefit. |
+| Production provisioning | `deploy/ec2/cloud-init.yaml` as launch user-data (Docker, `deploy` user + generated key, Compose skeleton); furnishing verified over SSH after boot | Hand-provisioned instance; AMI snapshot | The instance is rebuildable from a checked-in text file — reviewable, reproducible, and identical next time (this instance is terminated after ~2 days). Only the deploy key's *public* half enters the file. |
+| Production volume | Separate 20 GiB gp3 at `/srv/minecraft`, UUID-persisted in `fstab`, `deploy`-owned | World on the boot volume | World survives instance termination; UUIDs survive device-renumbering. Volume identified by `lsblk` before formatting — the disk you format is the disk you verified. |
+| Production addressing & SSH | Elastic IP associated; SG: 22 from operator IP only, 25565 public, nothing else; Jenkins targets `${EC2_HOST}` (global env var), key via `ec2-deploy-key` credential + `sshagent` | Ephemeral IP; SSH world-open; IP hard-coded in Jenkinsfile | Stop/start must not break the player address or the deploy target. The deploy key lives only on the ThinkPad and in Jenkins — never on EC2, never in the repo. |
+| Rollback target storage | Previous tag recorded on EC2 (`.previous-image`) before any change | Jenkins-run-only variable | The server must remember its way back even if Jenkins dies mid-deploy. |
 
 ---
 
@@ -245,6 +251,17 @@ understands.
   `restart: unless-stopped` cannot resurrect it after a reboot — `up` is
   required. Proven by a real reboot in Phase 5; the volume (world,
   configs, ops) is unaffected either way.
+- **Rollback implemented, drill not performed.** The Deploy stage records
+  the previous tag, verifies health, and restores the previous image on
+  failure — and each remote command was rehearsed manually over SSH before
+  automation. The live poison-build drill was deliberately skipped: this
+  is disposable demo infrastructure with no dependent players. Recorded
+  here rather than implied tested; revisit if the server ever becomes
+  load-bearing (five-minute drill: one `-broken` suffix, one build, revert).
+- **Jenkins over HTTP on the LAN.** The controller UI is
+  `http://192.168.0.50:8080` — deliberate for a dedicated home server, and
+  the "Not secure" browser warning is expected. HTTPS via reverse proxy is
+  future work.
 
 ---
 

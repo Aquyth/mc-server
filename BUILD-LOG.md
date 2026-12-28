@@ -3,7 +3,7 @@
 > Taking a working native Paper server, containerizing it, and building a real
 > CI/CD pipeline around it — without ever touching the live world.
 
-**Status:** Phase 7 of 13 complete — Jenkins pipeline green end-to-end (checkout → lint → build → Trivy scan → smoke test → push); SHA-tagged images publishing to private Docker Hub; EC2 deployment next (Phase 8, one sitting)
+**Status:** Phase 9 of 13 complete — EC2 production deployed manually and via Jenkins Deploy stage (build #32 green); rollback implemented, drill skipped by decision (documented limitation); teardown next (Phase 12)
 **Started:** 2026-12-05
 **Author:** sharm
 **Repository:** https://github.com/aquyth/mc-server (public)
@@ -103,6 +103,9 @@ Terms I actually had to learn, in my own words. Grows every phase.
 | **Groovy string escaping** | Jenkins `sh """..."""` passes through two parsers. Groovy strips one layer of backslash, so the shell receives a literal `\` only when the file shows `\\`; `${...}` interpolates in `"""` but not in `'''`. Every mysteriously-empty variable in this phase was one of these two rules. |
 | **Smoke test** | Running the exact built image briefly, polling its own log for `Done (`, always cleaning up. A clean vulnerability scan proves the image is *safe*, not that it *boots* — the smoke test is the only stage that knows the difference. |
 | **Accepted risk (documented)** | A finding you knowingly waive with a written rationale, scope, and review trigger — vs. silently ignoring it. Paper's five bundled-library CVEs live in `.trivyignore` with the reasoning in the file itself. |
+| **cloud-init** | AWS's first-boot provisioner: the user-data script prefixed `#cloud-config` runs as root in the machine's first minutes — installs packages, creates users, writes files. The instance is *furnished from a checked-in text file* instead of by console clicks and memory. |
+| **Elastic IP (EIP)** | A static public IPv4 you own in AWS. Without it, stop/start hands the instance a new public IP and breaks both the player address and Jenkins' SSH target. Costs ~$0 while associated, billed while allocated-unattached — released at teardown. |
+| **Rollback target** | The last-known-good image tag, recorded on the target machine (`.previous-image`) *before* a deploy changes anything. Remembering it on EC2 rather than in Jenkins means the target survives Jenkins restarts — the server itself knows its way back. |
 
 ---
 
@@ -147,6 +150,12 @@ Terms I actually had to learn, in my own words. Grows every phase.
 | Trivy gate | HIGH/CRITICAL + `--ignore-unfixed` + `--exit-code 1`, run as a container; OS patched via `apt-get upgrade -y`; unused `/usr/bin/pebble` deleted from the image; Paper's 5 bundled CVEs accepted in `.trivyignore` with rationale | Failing on every finding, or not scanning at all | 16 HIGH findings decomposed into three owners: Ubuntu OS (fixed in-image), pebble binary (unused — removed), Paper's libraries (upstream's, unfixable by us). Each got its correct response instead of one blanket behaviour. |
 | Smoke test credentials | Disposable `RCON_PASSWORD=smoke-test-only` inline in the stage | Jenkins-stored credential for a throwaway password | The server lives ≤3 minutes, on a LAN-bound spare port, with an empty whitelist and a throwaway volume. Generating/storing a "real" secret for it adds machinery without adding safety. The rationale is recorded here and in the stage's commit — accepted risk, eyes open. (The Docker Hub PAT, by contrast, is a stored Jenkins credential injected via `withCredentials` + `--password-stdin`, never in code.) |
 | Smoke test heap | Full published 5G heap | Downsized smoke heap for coexistence | The smoke test proves *the artifact as published* boots. Downsizing would test a different configuration than production. Consequence documented: pipeline runs imply `mc-staging` stopped (one 5G JVM per 8 GB box). |
+| EC2 provisioning | Checked-in `deploy/ec2/cloud-init.yaml` as launch user-data: Docker + Compose, `deploy` user (UID 1000) with generated SSH public key, Compose skeleton, completion marker — verified over SSH after boot | Hand-provisioning over SSH; AMI snapshot | A text file in the repo makes the instance rebuildable and reviewable; console-clicked machines are neither. The deploy key is generated on the ThinkPad — only its public half enters cloud-init; the AWS console `.pem` was deliberately not copied or used. |
+| Production data volume | Separate 20 GiB gp3, ext4, mounted at `/srv/minecraft`, UUID in `fstab` (not device name) | World on the root volume | The world survives instance termination and independent teardown; device names shift under NVMe enumeration, UUIDs don't. Volume identified by `lsblk` (root `nvme0n1` vs new `nvme1n1`, verified no-FSTYPE) *before* `mkfs` ran. |
+| Production addressing | Elastic IP associated to the instance; port 22 restricted to the operator's current IP; 25565 open | Ephemeral public IP; SSH open to the world | Stop/start must not break the player address or Jenkins' target. SSH-from-anywhere on a box holding a Docker Hub login is an invitation; the IP restriction is the gate. |
+| Deploy target addressing in Jenkins | `EC2_HOST` as a Jenkins **global environment variable** | IP hard-coded in the Jenkinsfile | Infrastructure belongs in configuration, not code. One place to repoint if the EIP ever changes; the Jenkinsfile stays portable and secret-free (an IP is not a secret). |
+| Rollback state location | Previous tag recorded on EC2 (`.previous-image`) before any change | Remembered only in the Jenkins run's environment | If Jenkins dies mid-deploy, the rollback knowledge must survive with the server, not with the CI run. EC2-side recording is three lines and restart-proof. |
+| Rollback drill | **Skipped by deliberate decision** — implemented and manually rehearsed (record/update/pull/health by hand over SSH), never triggered live | Full poison-build drill | The instance is disposable demo infrastructure with no players depending on it; the deploy path itself is proven (build #32). The honest claim recorded everywhere is "implemented, not drilled" — revisit if this server ever becomes load-bearing. |
 
 ---
 
@@ -792,7 +801,148 @@ SHA-tagged to the private repo from poll-triggered builds alone. `Hello`
 scout stage removal and the final green screenshot belong to the closing
 admin round. ThinkPad working tree: Jenkinsfile (6 stages), `.hadolint.yaml`,
 `.trivyignore`, Dockerfile (pipefail, USER 1000, apt upgrade, pebble
-removal) — commit discipline maintained per stage throughout.
+removal) — commit discipline maintained per stage throughout. (Done in
+the admin round that followed: `Hello` retired, all-green train
+screenshotted, docs pushed through Phase 7.)
+
+### 2026-12-26/27 — Phase 8: EC2 provisioning and first manual deploy
+
+**Why:** the pipeline had nowhere to deliver *to*. One ephemeral production
+host, furnished from the repo, proven playable — then automated.
+
+**Did:**
+
+- Wrote `deploy/ec2/cloud-init.yaml` in the repo *before* any AWS clicks —
+  the checklist-first discipline from Phase 0 applied to infrastructure:
+  apt update/upgrade, install `docker.io` + `docker-compose-v2` + `ufw`,
+  create user `deploy` (UID 1000, groups sudo+docker, passwordless sudo),
+  write the production Compose skeleton to `/opt/minecraft-app/`
+  (`25565:25565` published, RCON unpublished as always), `systemctl enable
+  --now docker`, completion marker in `/var/log/cloud-init-done.log`.
+  Secrets are conspicuously absent: `${IMAGE}`/`${RCON_PASSWORD}` resolve
+  from the EC2-side `.env` at deploy time.
+- Generated the deploy keypair **on the ThinkPad**
+  (`ssh-keygen -t ed25519`, comment `mc-deploy-ec2`); only the `.pub` half
+  entered cloud-init via a `sed` placeholder replacement. The AWS console
+  `.pem` was deliberately never copied or used — one door (the deploy key,
+  later Jenkins' credential), no spare private keys floating around.
+- Launched `m7i-flex.large` in **ap-south-1**, Ubuntu LTS, 30 GB gp3 root,
+  security group: **22 from my IP only, 25565 from 0.0.0.0/0, nothing else**
+  (no 8080, no 2375 — the rules from the plan, verbatim).
+- Verified furnishing over SSH as `deploy` instead of trusting it:
+  `docker --version` 29.1.3, Compose 2.40.3, marker log present, Compose
+  file in place.
+- **Data volume, as its own deliberate step:** created a separate 20 GiB
+  gp3 volume, attached as `/dev/sdf`. Identified on-box with `lsblk`
+  *before* any destructive command — `nvme0n1` root vs `nvme1n1` 20G
+  FSTYPE-empty — then `mkfs.ext4`, mounted at `/srv/minecraft`,
+  `chown deploy:deploy`, and persisted in `/etc/fstab` **by UUID**
+  (`2ed30aa5-...`). One slip caught immediately: the placeholder's angle
+  brackets were pasted literally into the fstab line; removed, correct
+  bare-UUID line written, `daemon-reload`, verified with grep.
+- **Elastic IP** allocated and associated — stop/start can no longer break
+  the player address or Jenkins' future SSH target. (Corrected aloud in
+  the session: the game port is **25565**, despite an in-chat typo of 2565;
+  the successful join proved the SG rule was right all along.)
+- First deploy manual and watched, by design: interactive `docker login`
+  on EC2, `.env` written on-box with the RCON password generated in place
+  (`openssl rand -hex 24`, never displayed — one 48-hex line nobody saw),
+  IMAGE patched from a placeholder to the real SHA tag
+  `aquyth/mc-paper:26.3-273-c450684` (tag located from Jenkins' Build-stage
+  log — the UI hides it; git short-SHA is the cross-check), `compose pull`
+  → `up -d` → logs to `Done (16.546s)!` → **joined and played 5 minutes**.
+  Two joins logged (`Aquyth[/49.205.46.255:...]`), world persisted between
+  them. One interruption en route: a ThinkPad-side `docker compose down`
+  plus reboot briefly took staging down mid-phase — recovered by `up`
+  against the surviving volume, the persistence story re-proven by accident.
+
+**Learned:**
+
+- `lsblk` before `mkfs` is not caution theatre; it is the only thing
+  standing between "format the new volume" and "format the root disk".
+  The output cost two seconds.
+- Placeholders in copy-pasted `fstab` lines survive into the real file —
+  the grep verification caught angle brackets, same reflex that's caught
+  every other typo in this log.
+- An ephemeral public IP is a time bomb for automation; SSH-based deploy
+  targets must be Elastic IPs or they break silently at the worst moment.
+
+**State at phase end:** production running healthy on the Elastic IP,
+world on its own volume, manual deploy path proven. Next: teach Jenkins
+to do exactly what was just done by hand.
+
+### 2026-12-27 — Phase 9: Deploy stage, Git cache incident, rollback decision
+
+**Why:** the last manual step in the chain. After this, a GitHub push is
+the only human action between commit and a healthy production server.
+
+**Did:**
+
+- Stored the deploy private key on the ThinkPad as Jenkins credential
+  `ec2-deploy-key` (SSH Username-with-private-key, username `deploy`) —
+  the *complete* key block, `BEGIN`/`END OPENSSH PRIVATE KEY` lines
+  included; the key itself never passed through chat. (One rehearsal
+  misstep, mine: I sent the owner to `cat` the key while SSH'd into EC2,
+  where it correctly does not exist. Keys live on the ThinkPad and in
+  Jenkins — never on the target.)
+- Set **`EC2_HOST`** as a Jenkins global environment variable rather than
+  hard-coding the Elastic IP in the Jenkinsfile.
+- Rehearsed the three remote commands by hand over SSH before automating
+  anything: record outgoing tag to `.previous-image` (file verified by
+  reading it back), `sed` the IMAGE line (same tag — a no-op rehearsal),
+  pull/up/health-poll. Each step's output pasted and checked. The owner
+  then called it correctly: a same-tag rehearsal proves nothing new —
+  **skip to Jenkins**, where the only unproven link actually lives.
+- Added the **Deploy stage** after Push: `sshagent(['ec2-deploy-key'])` →
+  record previous tag **on EC2** → `sed` IMAGE line to this build's
+  `${env.IMAGE_TAG}` → pull → up → poll `(healthy)` ≤180s → on failure,
+  restore `.previous-image`, redeploy, exit non-zero (server recovered,
+  build red, failure stays visible). `StrictHostKeyChecking=accept-new`
+  used for first contact, with the trust-on-first-use caveat recorded
+  rather than hidden.
+- **Build #32 green**, full train — Checkout 1s → Lint 7s → Build 1s →
+  Scan 2m51s → Smoke 44s → Push 8s → **Deploy 24s** — screenshot taken
+  as the portfolio centrepiece: the green train with red builds #28–#31
+  still visible above it.
+
+**The Git cache incident (builds #21–#31, resolved).** Jenkins began
+failing every fetch: `object file .git/objects/b7/295935... is empty`,
+`fatal: cannot read existing object info`. Deleting the workspace clone
+did not help — the same hash failed again. Diagnosis by elimination:
+the ThinkPad repo fsck'd clean and `cat-file -t` returned `commit`; a
+fresh clone *outside* Jenkins fsck'd clean too (106/106 objects). The
+damage was local to Jenkins' separate SCM cache —
+`/srv/jenkins/home/caches/git-abb959.../.git/objects/b7/...` was a
+**0-byte file**, left by an interrupted fetch during a crash/restart.
+Fix: stop Jenkins, remove that one cached object, restart — Jenkins
+re-fetched cleanly and builds went green again. Lessons, both recorded:
+workspace ≠ cache (Jenkins keeps two Git stores, and each can rot
+independently); and a five-minute `find ... -size 0` would have found
+this in one command instead of three rounds of workspace deletion.
+
+**Rollback drill — skipped, by deliberate decision.** The mechanism is
+implemented and its components were each manually rehearsed over SSH;
+the full poison-build drill (deploy a guaranteed-bad tag, watch
+restore) was **not performed**. Rationale, recorded honestly: disposable
+demo instance, no dependent players, deploy path itself proven by
+build #32. The claim made everywhere in this project is therefore
+precisely *"rollback implemented, drill not performed"* — revisit if
+this server ever becomes load-bearing, at which point the five-minute
+Method-A drill (one-line `-broken` tag suffix, one build, revert) is
+the recorded way to do it.
+
+**Learned:**
+
+- A signed-off manual rehearsal only proves the *human* path. The only
+  unproven link in automation is the automation itself — test that.
+- Jenkins has more than one Git cache. When the same hash fails after a
+  fresh clone, stop deleting clones and go find the other store.
+- "Implemented" and "tested" are different sentences. Write the one
+  that's true.
+
+**State at phase end:** production deploys itself from Jenkins; the
+pipeline is complete GitHub-push → healthy-EC2-server. Remaining: final
+evidence filing and README polish (Phase 11), then teardown (Phase 12).
 
 ---
 
@@ -816,6 +966,8 @@ removal) — commit discipline maintained per stage throughout.
 | 14 | `docker build` in Jenkins: `unable to prepare context: path "/srv/..." not found` — the CLI inside Jenkins reads the context, it needs its own workspace path | Build (and only the build) switched back to `env.WORKSPACE` | 7 |
 | 15 | ShellCheck image invoked as `shellcheck shellcheck *.sh` → `openBinaryFile: does not exist`, glob unexpanded | Dropped the duplicated tool name; absolute per-script paths, image's own entrypoint does the work | 7 |
 | 16 | Smoke test timed out 180s: `cp: cannot create regular file '/data/eula.txt': Permission denied` — data dir created inside Jenkins, bind-mounted root-owned on the host | Named volume + one-off root `chown 1000:1000` before boot; cleanup removes the volume on both paths | 7 |
+| 17 | `fstab` line written with literal angle brackets (`UUID=<2ed30aa5-...>`) from the paste-placeholder | Removed the bad line, wrote the bare-UUID entry, `daemon-reload`, grep-verified | 8 |
+| 18 | Jenkins fetch failing for builds #21–#31: `object file .../b7295935... is empty`, survived workspace deletion — a 0-byte object in Jenkins' separate SCM cache (`/srv/jenkins/home/caches/git-abb959.../`), not in the workspace or GitHub | Proved GitHub/small-clone healthy by independent fsck, found the 0-byte cache object with `find`, removed it with Jenkins stopped; clean refetch, builds green | 9 |
 
 ---
 
@@ -825,8 +977,12 @@ removal) — commit discipline maintained per stage throughout.
 - [x] Publish the image to a private Docker Hub repo — Phase 5: `aquyth/mc-paper:26.3-273`, 169 MB compressed / 602 MB local, pull-back proof after deleting both local tags
 - [x] Jenkins controller on the ThinkPad — Phase 6: derivative image (`deploy/jenkins/`), LAN-only 8080, Docker CLI verified inside, Docker Hub credential stored (ID `dockerhub`), job `mc-server-ci` created
 - [x] Grow the Jenkinsfile beyond the checkout proof: lint → build → Trivy → smoke test → push, poll-SCM trigger — Phase 7 complete, pipeline green end-to-end
-- [ ] Remove the scout `Hello` stage and take the final all-green Stage View screenshot — Phase 7 closing admin
-- [ ] Provision EC2 (ap-south-1, `m7i-flex.large`, cloud-init, SG, EIP) and first manual deploy — Phase 8, next, one sitting
+- [x] Remove the scout `Hello` stage and take the final all-green Stage View screenshot — Phase 7 closing admin (done; later superseded as centrepiece by build #32 with Deploy)
+- [x] Provision EC2 (ap-south-1, `m7i-flex.large`, cloud-init, SG, EIP) and first manual deploy — Phase 8 complete: healthy, joined, played
+- [x] Jenkins Deploy stage + EC2 SSH credential — Phase 9 complete: build #32 green end-to-end (Deploy 24s); Git cache corruption diagnosed and repaired
+- [ ] Rollback drill — **skipped by decision** (implemented + manually rehearsed, never triggered live); documented limitation, revisit if the server becomes load-bearing
+- [ ] Teardown: terminate instance → delete data volume → release EIP → delete SG + key pair → confirm Billing $0 — Phase 12, next
+- [ ] Final README polish + evidence filing (build #32 screenshot, EC2 `ps` shot, deploy numbers) — Phase 11
 - [x] Seed configs, entrypoint, healthcheck, Compose — Phase 3, image rebuilt as `173f14f9f6fc`
 - [ ] Commit + push the Phase 4 fixes, Phase 5/6 code (`deploy/jenkins/`), the scout Jenkinsfile, and these docs from the ThinkPad repo
 - [x] Repo skeleton — Phase 1, commit `206c93e` pushed to `aquyth/mc-server`
@@ -857,6 +1013,8 @@ Screenshots, pipeline runs, and measured numbers. Filled in from Phase 11.
 | Jenkins pipeline Stage View: build #9 (Lint fix) and later full-train greens; builds #5–#8 red history | Screenshots, captured Phase 7 (filed Phase 11) |
 | Trivy scan: 16 HIGH decomposed (6 OS → patched via apt upgrade, 5 pebble → binary removed, 5 Paper-bundled → `.trivyignore` accepted risk); final gated scan clean | Stage output, captured Phase 7 (filed Phase 11) |
 | Smoke stage green (named volume + chown fix) and Push digest line | Stage output, captured Phase 7 (filed Phase 11) |
+| **Build #32 Stage View — full train green incl. Deploy 24s, red #28–#31 above (Git-cache incident)** | Screenshot, portfolio centrepiece, captured Phase 9 (filed Phase 11) |
+| EC2 production healthy: `mc-production Up (healthy)`, image `...-c450684`, player joined ×2 from public IP | Terminal + logs, captured Phase 8–9 (filed Phase 11) |
 | `docker ps` on EC2 | TODO |
 | In-game join screen | TODO |
 | Deploy duration | TODO |
