@@ -5,13 +5,15 @@ builds and security-scans the image, publishes it to a private Docker Hub regist
 and deploys it to a separate EC2 host with healthcheck-gated rollout and automatic
 rollback.
 
-> **Status:** work in progress — Phase 9 of 13 complete. The pipeline now
-> deploys itself: a GitHub push self-triggers Jenkins (Poll SCM), which
-> lints, builds, scans, smoke-tests, pushes a SHA-tagged image, then SSHes
-> to EC2 (ap-south-1), swaps the tag, and verifies the container healthy —
-> build #32 green end-to-end including Deploy (24s). Rollback is implemented
-> and manually rehearsed; the live drill was deliberately skipped (see
-> Known limitations). Teardown is the final step (Phase 12).
+> **Status:** ✅ Complete. A GitHub push self-triggers Jenkins (Poll SCM),
+> which lints, builds, scans, smoke-tests, pushes a SHA-tagged image to
+> private Docker Hub, then SSHes to EC2 (ap-south-1), swaps the tag, and
+> verifies the container healthy — build #32 green end-to-end including
+> Deploy (24s); full pipeline ~4m30s, Scan-dominated. Production was then
+> played on, evidence filed (`docs/screenshots/`), and the instance
+> terminated with all AWS resources released and verified $0 accruing.
+> Rollback is implemented and manually rehearsed; the live drill was
+> deliberately skipped (see Known limitations).
 > Sections marked _TBD_ are filled in as the project
 > reaches them. See [BUILD-LOG.md](BUILD-LOG.md) for the decision trail and
 > the mistakes.
@@ -212,9 +214,18 @@ understands.
 ## Known limitations
 
 - **Single production host.** No high availability, no autoscaling, no load balancing.
-- **Ephemeral production.** The EC2 instance is intentionally short-lived to control
-  cost. The deliverable is the pipeline, not uptime.
+- **Ephemeral production — terminated.** The EC2 instance was intentionally
+  short-lived (~2 days): deployed, played on, evidence captured, then
+  terminated with its volume, EIP, security group and key pair deleted and
+  $0 accruing verified. The deliverable is the pipeline, not uptime — the
+  repo rebuilds the whole environment (`deploy/ec2/cloud-init.yaml` +
+  Jenkins) in minutes.
 - **Manual teardown.** Instances, volumes, and Elastic IPs are cleaned up by hand.
+- **Phase numbering.** Rollback drill (planned Phase 10) skipped by decision
+  — see the rollback bullet below. Evidence (planned Phase 11) was captured
+  per milestone and filed incrementally in `docs/screenshots/` rather than
+  collected in a separate pass. The build #32 Stage View — full train green
+  including Deploy, red builds #28–#31 above it — is the centrepiece evidence.
 - **Brief downtime on deploy.** A redeploy restarts the container; connected players
   are disconnected. There is no blue-green swap.
 - **Jenkins holds the Docker socket.** It is root-equivalent on the build host. That
@@ -232,11 +243,10 @@ understands.
   there sends SIGINT (Paper treats it as a graceful stop, but it is still an
   accident waiting to happen). Administration goes through the volume files
   and RCON instead.
-- **Fixes not yet committed.** The `/opt/paper.jar` relocation, the
-  entrypoint append-if-missing fix, the `.env` IPv6-flag removal,
-  `deploy/jenkins/`, the pipeline files (`.hadolint.yaml`, `.trivyignore`,
-  Jenkinsfile) and these docs are proven on the ThinkPad but land in Git
-  with the next admin round.
+- **Code and docs in Git.** All Phase 2–9 code (Dockerfile fixes, entrypoint,
+  Compose, `deploy/jenkins/`, `deploy/ec2/`, Jenkinsfile, lint/scan configs)
+  and both documents are committed and pushed; screenshots are filed under
+  `docs/screenshots/`.
 - **One 5G JVM at a time.** Jenkins (~0.5G resident) + a 5G-heap server ≈
   6.3G of 7.15G usable on the ThinkPad. Pipeline runs imply staging is
   stopped; the native server and staging never run together.

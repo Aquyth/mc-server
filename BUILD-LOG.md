@@ -3,7 +3,7 @@
 > Taking a working native Paper server, containerizing it, and building a real
 > CI/CD pipeline around it — without ever touching the live world.
 
-**Status:** Phase 9 of 13 complete — EC2 production deployed manually and via Jenkins Deploy stage (build #32 green); rollback implemented, drill skipped by decision (documented limitation); teardown next (Phase 12)
+**Status:** COMPLETE — pipeline green end-to-end (GitHub → Jenkins → Docker Hub → EC2), evidence filed, EC2 terminated and all AWS resources released (Phase 12). The repo is the deliverable; the production instance was always disposable.
 **Started:** 2026-12-05
 **Author:** sharm
 **Repository:** https://github.com/aquyth/mc-server (public)
@@ -944,6 +944,44 @@ the recorded way to do it.
 pipeline is complete GitHub-push → healthy-EC2-server. Remaining: final
 evidence filing and README polish (Phase 11), then teardown (Phase 12).
 
+### 2026-12-28/29 — Phases 11–12: evidence filed, EC2 terminated
+
+**Phase 11 (absorbed, closed here):** evidence was captured per milestone
+all along — build #32's Stage View, TPS readings, scan tables, join logs —
+and filed in the closing admin round: four screenshots into
+`docs/screenshots/` (Docker build 602 MB; Scan-failure→green builds
+#16–#18; build #32 full train incl. Deploy; in-game on EC2 at the beach
+spawn, coords 94, 68, -10), copied to the ThinkPad, committed, pushed.
+One weak fifth shot (server-list ping) was dropped by the owner — four
+frames that each prove something distinct beat five that repeat.
+
+**Phase 12 — teardown, in order, verified:**
+
+1. SSH in, `docker compose down` — graceful stop, world saved
+2. Instance terminated (`m7i-flex.large`, ap-south-1, 30 GB root deleted with it)
+3. **20 GiB data volume deleted explicitly** — termination alone would have
+   kept it billing ~$2.40/mo; the separate-volume design made the world
+   deletable deliberately rather than accidentally
+4. **Elastic IP released** — allocated-unattached EIPs bill hourly; must be
+   released by hand after termination
+5. Security group and (unused) console key pair deleted
+6. Billing verified: **$0 accruing**, zero running instances/volumes
+7. SSH to the old EIP now fails to connect — the failure is the proof
+
+**Phase numbering, explicitly:** the original plan ran 0–12 in four
+milestones. Phase 10 (rollback drill) was skipped by decision — rollback
+implemented and its commands manually rehearsed, the live poison-build
+drill never fired, recorded as a limitation everywhere it matters.
+Phase 11 (evidence) was absorbed incrementally instead of collected at
+the end. Neither gap is silent: both dispositions are written here and
+in README.md's Known limitations.
+
+**Final state:** GitHub repo complete and self-consistent; Jenkins +
+staging still resident on the ThinkPad; native server untouched on
+build 205 since October, autostart off; AWS clean. The deliverable was
+always the pipeline and its documentation — the instance was a two-day
+stage for it, struck on schedule.
+
 ---
 
 ## 6. Mistakes index
@@ -980,9 +1018,9 @@ evidence filing and README polish (Phase 11), then teardown (Phase 12).
 - [x] Remove the scout `Hello` stage and take the final all-green Stage View screenshot — Phase 7 closing admin (done; later superseded as centrepiece by build #32 with Deploy)
 - [x] Provision EC2 (ap-south-1, `m7i-flex.large`, cloud-init, SG, EIP) and first manual deploy — Phase 8 complete: healthy, joined, played
 - [x] Jenkins Deploy stage + EC2 SSH credential — Phase 9 complete: build #32 green end-to-end (Deploy 24s); Git cache corruption diagnosed and repaired
-- [ ] Rollback drill — **skipped by decision** (implemented + manually rehearsed, never triggered live); documented limitation, revisit if the server becomes load-bearing
-- [ ] Teardown: terminate instance → delete data volume → release EIP → delete SG + key pair → confirm Billing $0 — Phase 12, next
-- [ ] Final README polish + evidence filing (build #32 screenshot, EC2 `ps` shot, deploy numbers) — Phase 11
+- [x] Rollback drill — **skipped by decision** (implemented + manually rehearsed, never triggered live); documented limitation, revisit if the server becomes load-bearing
+- [x] Teardown: terminated instance, deleted 20 GiB volume, released EIP, deleted SG + key pair, Billing verified $0 accruing — Phase 12 complete
+- [x] Final README polish + evidence filing (build #32 screenshot, EC2 `ps` shot, deploy numbers) — Phase 11 absorbed and closed: four screenshots in `docs/screenshots/`, committed and pushed
 - [x] Seed configs, entrypoint, healthcheck, Compose — Phase 3, image rebuilt as `173f14f9f6fc`
 - [ ] Commit + push the Phase 4 fixes, Phase 5/6 code (`deploy/jenkins/`), the scout Jenkinsfile, and these docs from the ThinkPad repo
 - [x] Repo skeleton — Phase 1, commit `206c93e` pushed to `aquyth/mc-server`
@@ -1015,7 +1053,7 @@ Screenshots, pipeline runs, and measured numbers. Filled in from Phase 11.
 | Smoke stage green (named volume + chown fix) and Push digest line | Stage output, captured Phase 7 (filed Phase 11) |
 | **Build #32 Stage View — full train green incl. Deploy 24s, red #28–#31 above (Git-cache incident)** | Screenshot, portfolio centrepiece, captured Phase 9 (filed Phase 11) |
 | EC2 production healthy: `mc-production Up (healthy)`, image `...-c450684`, player joined ×2 from public IP | Terminal + logs, captured Phase 8–9 (filed Phase 11) |
-| `docker ps` on EC2 | TODO |
-| In-game join screen | TODO |
-| Deploy duration | TODO |
+| `docker ps` on EC2 — `mc-production Up (healthy)`, image `...-c450684` | Captured Phase 8–9 (text in log; filed Phase 11) |
+| In-game join screen — Aquyth spawned on EC2 beach (94, 68, -10) | `docs/screenshots/04-ec2-in-game-spawn.png` |
+| Deploy duration | 24s (Jenkins Deploy stage, build #32); full pipeline ~4m30s (Scan-dominated) |
 | Image size | 602 MB (`mc-paper:26.3-273-local`) |
